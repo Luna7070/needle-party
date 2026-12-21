@@ -217,6 +217,12 @@ func _process(delta: float) -> void:
 		_f_sum = 0
 		_f_max = 0
 		_over = [0, 0, 0, 0, 0]
+		# (2026-11-19) the mod's own work is divided by these frames: it starts here too. It kept
+		# adding up through a reload while the frames started again, so "ms per frame" came out up
+		# to 100 times too high after a world re-entry (public 1.3.1: "belts 195.705" in a log
+		# whose worst frame was 47 ms).
+		if mp.perf_sum != null:
+			mp.perf_sum = {}
 	if not _sent_first:
 		if now - _in_world_since >= (minf(_first, PUBLIC_FIRST) if _public() else _first):
 			_mark()
@@ -792,12 +798,60 @@ func _build(facts: String, info: Dictionary, file: String, logs: PackedStringArr
 			_add(zip, str(fname), clean.apply(str(extra[fname])))
 	var errors := 0
 	if FileAccess.file_exists(godot_log):
-		var kept := Blanker.only_errors(FileAccess.get_file_as_string(godot_log))
-		errors = kept.count("\nERROR:") + kept.count("\nSCRIPT ERROR:") + kept.count("\nUSER ERROR:")
-		_add(zip, "errors.txt", clean.apply(kept.right(MAX_TEXT)))
+		var got := _log_errors(godot_log)
+		errors = int(got[1])
+		_add(zip, "errors.txt", clean.apply(str(got[0]).right(MAX_TEXT)))
 	_add(zip, "meta.json", _meta(info, errors))
 	zip.close()
 	return [LAST, info, file, errors]
+
+
+# (F101) The game's own log has no size limit: a run full of errors can write hundreds of MB, and the
+# game keeps the log of a crashed run. Read whole (get_file_as_string, then a list of all its lines), such
+# a log took GBs of memory on the log thread, and one over 2 GB crashed the game: "p_size < 0" in resize,
+# then 0xc0000005 on the thread "Node(mp_logs.gd)::_build" (a crash log of 20 December, public 1.3.1 on
+# V20.5; the same in a copy with a 2.4 GB log). Now the error lines come only from the log's end
+# (LOG_TAIL), and the part before it is only counted, a piece at a time: the same count, little memory.
+const LOG_TAIL := 16 << 20    # bytes at the end of the game's log read for its error lines (the zip keeps 2 MB)
+const LOG_PIECE := 4 << 20    # bytes counted at a time before that
+const LOG_HEADS := ["\nERROR:", "\nSCRIPT ERROR:", "\nUSER ERROR:"]
+var _stop_build := false     # the game quits: the count stops at the next piece (the quit waits for this thread)
+
+# [the error lines of the log's end, the number of errors in the whole log]
+func _log_errors(path: String) -> Array:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return ["", 0]
+	var size := f.get_length()
+	if size <= 0:
+		return ["", 0]
+	var start := maxi(0, size - LOG_TAIL)
+	f.seek(start)
+	var tail := f.get_buffer(size - start)
+	var cut := 0
+	if start > 0:
+		# from a line's start: a UTF-8 letter cut in two would write errors of its own into the log
+		cut = tail.find(10)
+		if cut < 0:
+			return ["", 0]
+	var kept := Blanker.only_errors(tail.slice(cut).get_string_from_utf8())
+	var count := 0
+	var counted := kept if start == 0 else "\n" + kept
+	for h in LOG_HEADS:
+		count += counted.count(h)
+	# Before the end: only counted. Latin-1 makes one letter of every byte, and the heads are plain ASCII.
+	# A head ends before the next line break, so it never runs past `stop` (a line break, where the end starts).
+	var stop := start + cut
+	var pos := 0
+	while pos < stop and not _stop_build:
+		var n := mini(LOG_PIECE, stop - pos)
+		f.seek(pos)
+		var piece := f.get_buffer(mini(n + 16, stop - pos)).get_string_from_ascii()
+		for h in LOG_HEADS:
+			# heads that start in this piece: they may end in the next 16 bytes
+			count += piece.count(h, 0, mini(n + (h as String).length() - 1, piece.length()))
+		pos += n
+	return [kept, count]
 
 
 # The card's facts once more, for a program to read: fixed keys, so whatever reads the
@@ -945,5 +999,6 @@ func _on_posted(result: int, code: int, _headers: PackedStringArray, _body: Pack
 
 func _exit_tree() -> void:
 	if _thread != null:
+		_stop_build = true   # (F101)
 		_thread.wait_to_finish()
 		_thread = null

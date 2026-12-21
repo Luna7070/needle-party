@@ -43,7 +43,9 @@ const COST_N := 600
 const ERR_MAX := 3            # our frames that did not finish before it is a fault
 const INITIAL := 64
 const EPS := 0.000001
-const BATCH_API := ["watch", "unwatch", "pool_wanted"]
+# (2026-12-17) game build 27482856 has no pool_wanted (one drawer only): not needed to draw, only
+# for the panel, so it is asked only when it is there
+const BATCH_API := ["watch", "unwatch"]
 const MIRROR_API := ["first", "count", "seq_of", "row_group", "rel_of", "s_of", "speed_of", "row_room",
 	"draw_into", "lead_seconds", "record"]
 # per belt flags (_bfl)
@@ -409,7 +411,7 @@ func stats() -> Dictionary:
 	return {"active": active, "mirror": mirror, "fault": fault, "belts_hidden": _belts.size(),
 		"belts_drawn": belts_drawn, "rows_drawn": rows_drawn, "rows_written": rows_written, "slots": slots,
 		"groups": _order.size(), "rewatched": rewatched, "bad_kinds": _kd_why.duplicate(), "frames": _cost_i,
-		"drawer": ("pool" if bool(_batch.call("pool_wanted")) else "batch") if _batch != null else "",
+		"drawer": ("pool" if (_batch as Script).has_script_method("pool_wanted") and bool(_batch.call("pool_wanted")) else "batch") if _batch != null else "",
 		"headless": _headless, "has_ver": _has_ver, "takes": takes, "belts_far": nf, "chg_on": _chg_on, "belts_act": _nact,
 		"ms_p50": _pct(c, 0.5), "ms_p99": _pct(c, 0.99), "ms_max": _pct(c, 1.0),
 		"mirror_src_ms_p50": _pct(m, 0.5), "mirror_src_ms_p99": _pct(m, 0.99)}
@@ -595,7 +597,7 @@ func _round_prep() -> void:
 	_wd_p = null
 	var inst: Variant = _batch.get("instance") if _batch != null else null
 	if inst != null and is_instance_valid(inst):
-		var d: Variant = inst.get("_by_run")
+		var d: Variant = _drawn_runs(inst)
 		if d is Dictionary:
 			_wd_b = d
 	if _pool != null:
@@ -725,7 +727,7 @@ func _show(b: Belt) -> void:
 func _watched(run: Object) -> bool:
 	var inst: Variant = _batch.get("instance")
 	if inst != null and is_instance_valid(inst):
-		var d: Variant = inst.get("_by_run")
+		var d: Variant = _drawn_runs(inst)
 		if d is Dictionary and (d as Dictionary).has(run):
 			return true
 	if _pool != null:
@@ -735,6 +737,17 @@ func _watched(run: Object) -> bool:
 			if d2 is Dictionary and (d2 as Dictionary).has(run):
 				return true
 	return false
+
+
+# (F82) the game drawer's list of the runs it draws: _by_run up to build 26825799, _frame_runs on
+# 27482856 (every live run, near or far; measured). With neither, a belt we hid was never given
+# back to the game's drawer: with smooth belts turned off on a guest, every row on 516 belts was
+# drawn by nobody (seen in the picture).
+func _drawn_runs(inst: Object) -> Variant:
+	var d: Variant = inst.get("_by_run")
+	if d is Dictionary:
+		return d
+	return inst.get("_frame_runs")
 
 
 # the same with the run lists read at the round's start

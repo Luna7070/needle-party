@@ -220,9 +220,15 @@ static func _is_a(o: Variant, cname: String) -> bool:
 func _restore_floor_cap() -> void:
 	if _cap_was == null:
 		return
-	var cfg := get_node_or_null("/root/Cfg")
-	if cfg != null:
-		cfg.set("prop_cap", _cap_was)
+	# (F100) When the game quits, the mod's node runs this from its _exit_tree, after its children (this
+	# node) already left the tree: the absolute path was an engine error then ("Can't use get_node() with
+	# absolute paths from outside the active scene tree", public 1.3.1 log 2026-12-19; reproduced with a
+	# guest copy that quits). Nothing needs putting back at that point: the cap is not written to the
+	# settings file (see above). Leaving a world or a session runs this with the node in the tree.
+	if is_inside_tree():
+		var cfg := get_node_or_null("/root/Cfg")
+		if cfg != null:
+			cfg.set("prop_cap", _cap_was)
 	_cap_was = null
 
 
@@ -255,6 +261,8 @@ func shutdown() -> void:
 			_remove_copy(it)
 	_sinking.clear()
 	_boarded.clear()
+	for g in _rp_wait.keys():
+		_drop_wait(g)
 	_rp_wait.clear()
 	_rp_shown.clear()
 	_held.clear()
@@ -410,7 +418,15 @@ func host_take(item: Variant) -> bool:
 # ------------------------------------------------------------------ local events
 
 func _on_added(item: Node) -> void:
-	if _busy or not _ready_map or item.has_meta("mp_id"):
+	if leaving or _busy or not _ready_map or item.has_meta("mp_id"):
+		return
+	# (F97) The game can make an item that does not get into the tree (its own folding of items
+	# finished the factory step inside a removal, and the belt end's item could not go in: "Parent
+	# node is busy"). Reading where it is printed "!is_inside_tree()" (host logs of 19 December,
+	# public 1.3.1). It is taken on when it does get in.
+	if not item.is_inside_tree():
+		if not item.tree_entered.is_connected(_on_added.bind(item)):
+			item.tree_entered.connect(_on_added.bind(item), CONNECT_ONE_SHOT)
 		return
 	var id := _new_id()
 	_adopt(item, id, _me())
@@ -438,7 +454,7 @@ func _on_added(item: Node) -> void:
 		mp.trace.act("ev=belt_take id=%d kind=%s seq=%d" % [_iid(id), item.item_id, int(_aim.get("seq", -1))])
 		mp.trace.bump("belt_take")
 		var hseq := _host_seq(_aim)
-		mp._rx_belt_take.rpc_id(1, id, int(_aim["kind"]), _aim["at"], hseq)
+		mp.to_host(&"_rx_belt_take", [id, int(_aim["kind"]), _aim["at"], hseq])
 		var bs: Variant = mp.world_sync.get("belts_sync") if mp.world_sync != null else null
 		if bs != null and bs.has_method("note_taken"):
 			bs.call("note_taken", hseq)
@@ -548,8 +564,28 @@ func _remove_copy(it: Node) -> void:
 		_let_go(it)
 	_forcetron_lets_go(it)
 	_busy = true
-	props.remove(it)
+	_props_remove(it)
 	_busy = false
+
+
+# (F93) Every item this mod takes out of the world or puts in goes through these two: the game's
+# factory step first (as F91 for straws). An item leaving the tree finishes the game's step if it
+# still runs (FactoryClock.finish_step); its belt tails then put the rows at belt ends into the
+# world as items, under the same parent that is just taking our item off. They could not go in
+# ("Parent node is busy setting up children, add_child() failed", "remove_child() can't be called
+# at this time"), and the rows' items were read outside the tree ("!is_inside_tree()" in the game's
+# `load_shape` and `_take`). Seen in host and guest logs of 19 December (public 1.3.1 on V20.4, 11
+# logs; one guest crashed 10 minutes later), always from `_settle_sinking` -> `_remove_copy`.
+func _props_remove(it: Node) -> void:
+	if mp != null and is_instance_valid(mp):
+		mp.factory_join()
+	props.remove(it)
+
+
+func _props_spawn(item_id: String, xf: Variant, state: Variant) -> Variant:
+	if mp != null and is_instance_valid(mp):
+		mp.factory_join()
+	return props.spawn(item_id, xf, state)
 
 
 # The Forcetron keeps hold of what it pulled and asks where each is every frame. A message from
@@ -569,7 +605,16 @@ func _forcetron_lets_go(it: Node) -> void:
 			tool.call("_lose", at)
 
 
+# (2026-11-19) mp.leave() sets this on a guest in the host's world: that world is taken down right
+# after, with us still listening (shutdown comes with the next frame). By then we are offline, so
+# every item of the host counted as ours and was logged "delete why=other" (36-51 lines per leave
+# in public 1.3.1 guest logs: they looked like items that vanished on the guest only), and items
+# made in the teardown got ids in the host's range. Nothing is logged or sent while it is set.
+var leaving := false
+
 func _on_removed(item: Node) -> void:
+	if leaving:
+		return
 	_carry_forgets(item)
 	if not item.has_meta("mp_id"):
 		return
@@ -586,7 +631,7 @@ func _on_removed(item: Node) -> void:
 		# our belt took it, but the host's belts are the real ones: hand it over
 		# there, or the host's next belt snapshot wipes it and the hay is gone
 		_flush_builds_first()
-		mp._rx_prop_board.rpc_id(1, id, _boarded[id])
+		mp.to_host(&"_rx_prop_board", [id, _boarded[id]])
 		_boarded.erase(id)
 		_handed[id] = Time.get_ticks_msec()
 		_iev(id, "handover", item, " to=host via=belt")
@@ -785,6 +830,38 @@ func _gone(id: int, it: Variant, why: String) -> void:
 	_iev(id, "delete", it, " why=%s" % why, true)
 	mp.trace.bump(str(DEL_TALLY.get(why, "del_" + why)))
 	_rows_of.erase(id)
+	if mp.is_host:
+		_dead_note(id)
+
+
+# (2026-11-19, #58) Host: items that went (a machine ate one, a belt took one, ...) for a short
+# while. A guest's claim or add can be on its way while that happens: the claim came, the item
+# was not there any more and was forgotten, then the add made it again and the machine ate it a
+# second time (one item counted twice). An add from another player for one of these is refused.
+const DEAD_MS := 10000
+const DEAD_MAX := 4000
+var _dead := {}          # mp id -> msec it went (host)
+var late_adds := 0       # host: adds refused for an item that had gone (for the log and the test)
+
+
+func _dead_note(id: int) -> void:
+	if _dead.size() >= DEAD_MAX:
+		var now := Time.get_ticks_msec()
+		for k in _dead.keys():
+			if now - int(_dead[k]) > DEAD_MS:
+				_dead.erase(k)
+		if _dead.size() >= DEAD_MAX:
+			_dead.clear()
+	_dead[id] = Time.get_ticks_msec()
+
+
+func _just_gone(id: int) -> bool:
+	if not _dead.has(id):
+		return false
+	if Time.get_ticks_msec() - int(_dead[id]) <= DEAD_MS:
+		return true
+	_dead.erase(id)
+	return false
 
 
 # Why the game took one of our items out: sold at our stand, taken into our own player's
@@ -909,7 +986,7 @@ func _hand_rider(rb: Node) -> void:
 	_puppet(rb)
 	_place(rb, xf)
 	_flush_builds_first()
-	mp._rx_prop_board.rpc_id(1, id, xf)
+	mp.to_host(&"_rx_prop_board", [id, xf])
 
 
 # Host only. The guest's belt took one of the guest's items at xf. Take our copy
@@ -1337,7 +1414,7 @@ func _give_to_host(id: int, rb: RigidBody3D) -> void:
 	_iev(id, "handover", rb, " to=host")
 	# keep it moving the way it was thrown until the host's moves arrive
 	_goal[id] = Transform3D(xf.basis, xf.origin + vel * 0.1)
-	mp._rx_prop_drop.rpc_id(1, id, xf, vel, spin)
+	mp.to_host(&"_rx_prop_drop", [id, xf, vel, spin])
 
 
 # Host only. A guest let go of its item: take our copy over at that spot and
@@ -1472,10 +1549,17 @@ func on_add(sender: int, id: int, item_id: String, xf: Transform3D, state: Dicti
 	if have != null and is_instance_valid(have):
 		_goal[id] = xf
 		return
+	# (#58) it went here a moment ago: their add was on its way. It stays gone, for them too.
+	if mp.is_host and sender != _me() and _just_gone(id):
+		late_adds += 1
+		mp.trace.bump("add_after_gone")
+		mp.trace.note("item add refused: it went here %d ms ago" % (Time.get_ticks_msec() - int(_dead[id])))
+		mp._rx_prop_gone.rpc_id(sender, id)
+		return
 	if not ItemDb.has_item(item_id):
 		return
 	_busy = true
-	var it: Variant = props.spawn(item_id, xf, state)
+	var it: Variant = _props_spawn(item_id, xf, state)
 	_busy = false
 	if it != null:
 		_adopt(it, id, sender)
@@ -1512,7 +1596,11 @@ func on_boarded(ids: PackedInt64Array) -> void:
 				_rp_shown.erase(id)
 				_remove_copy(it)
 			else:
-				_rp_wait[it] = [id, Time.get_ticks_msec()]
+				# (F90) a picture of it waits for the row; the item goes now (see _row_wait_ghost)
+				var g := _row_wait_ghost(it as Node3D)
+				_remove_copy(it)
+				if g != null:
+					_rp_wait[g] = [id, Time.get_ticks_msec()]
 		elif not _sink_onto_belt(it as Node3D):
 			_remove_copy(it)
 
@@ -1533,10 +1621,44 @@ func rp_row_shown(id: int) -> void:
 	for it in _rp_wait.keys():
 		if int(_rp_wait[it][0]) == id:
 			_rp_wait.erase(it)
-			if is_instance_valid(it):
-				_remove_copy(it)
+			_drop_wait(it)
 			return
 	_rp_shown[id] = Time.get_ticks_msec()
+
+
+# (F90) The copy of an item the host's belt took stayed a real item here until its row was drawn
+# (up to RP_WAIT_MS): for that moment this PC had an item the host no longer had (the sync check:
+# 2-5 loose hay wads more on the guest, 3 of 20 gates), and it could be picked up or pushed. Now
+# a picture of it (its meshes, no body) waits in its place and the item goes at once.
+const ROW_WAIT_META := &"mp_row_wait"
+
+func _row_wait_ghost(it: Node3D) -> Node3D:
+	if it == null or world == null or not is_instance_valid(world) or not it.is_inside_tree():
+		return null
+	var g := Node3D.new()
+	g.name = "MPRowWait"
+	g.set_meta(ROW_WAIT_META, true)
+	world.add_child(g)
+	g.global_transform = it.global_transform
+	for mi in it.find_children("*", "MeshInstance3D", true, false):
+		if not (mi as Node3D).is_visible_in_tree():
+			continue
+		var c: Node = (mi as Node).duplicate(0)
+		for ch in c.get_children():
+			c.remove_child(ch)
+			ch.free()
+		g.add_child(c)
+		(c as Node3D).global_transform = (mi as Node3D).global_transform
+	return g
+
+
+func _drop_wait(n: Variant) -> void:
+	if n == null or not is_instance_valid(n):
+		return
+	if (n as Object).has_meta(ROW_WAIT_META):
+		(n as Node).queue_free()
+	else:
+		_remove_copy(n)
 
 
 func _far_from_me(n: Node3D) -> bool:
@@ -1555,7 +1677,7 @@ func _rp_wait_tick() -> void:
 			_rp_wait.erase(it)
 		elif now - int(_rp_wait[it][1]) > RP_WAIT_MS:
 			_rp_wait.erase(it)
-			_remove_copy(it)
+			_drop_wait(it)
 	for id in _rp_shown.keys():
 		if now - int(_rp_shown[id]) > RP_WAIT_MS:
 			_rp_shown.erase(id)
@@ -1686,6 +1808,7 @@ func on_claim(sender: int, id: int) -> void:
 	if not alive and mp.is_host and sender != _me():
 		mp._rx_prop_gone.rpc(id)
 		_forget(id)
+		_dead_note(id)   # (#58) their add may follow
 		return
 	var was_mine := _mine(id)
 	# Two players took it in the same moment and each kept claiming it from the
@@ -1801,7 +1924,7 @@ func on_census(sender: int, ids: PackedInt64Array, have: PackedInt64Array) -> vo
 				_release(mine)
 			mp._rx_prop_claim.rpc(id)
 	elif unsure.size() > 0:
-		mp._rx_prop_ask.rpc_id(1, unsure)
+		mp.to_host(&"_rx_prop_ask", [unsure])
 	for id in drop:
 		var it: Variant = _by_id.get(id)
 		_forget(id)
@@ -1874,7 +1997,7 @@ func on_reset(first: bool, ids: PackedInt64Array, owners: PackedInt32Array, entr
 		if not ItemDb.has_item(item_id):
 			continue
 		_busy = true
-		var it: Variant = props.spawn(item_id, e.get("xform", Transform3D.IDENTITY), e.get("state", {}))
+		var it: Variant = _props_spawn(item_id, e.get("xform", Transform3D.IDENTITY), e.get("state", {}))
 		_busy = false
 		if it != null:
 			_adopt(it, ids[i], owners[i])
@@ -2051,7 +2174,7 @@ func _watch_hatches() -> void:
 			carry.call("drop")
 		_carrying.erase(id)
 		_give_to_host(id, it as RigidBody3D)
-		mp._rx_hatch_load.rpc_id(1, id, (hatch as Node3D).global_position)
+		mp.to_host(&"_rx_hatch_load", [id, (hatch as Node3D).global_position])
 
 
 # Host: a guest's wheelbarrow wants into the dump hatch at `at`. It came with

@@ -4,12 +4,12 @@
 # hand-off and every RPC. Per-world syncing lives in mp_world.gd.
 extends Node
 
-const VERSION := "1.3.1"  # full game (app 5160800); older versions are refused at the hello
+const VERSION := "1.3.2"  # full game (app 5160800); older versions are refused at the hello
 # Raised whenever what travels between PCs changes, also between test builds of one
 # version: two TEST zips of 1.2.19 both said "1.2.19", a guest on the newer one waited for
 # belt messages the older host never sent, and every belt jammed. Host and guest must match.
-const PROTOCOL := 13
-const WIRE_VERSION := VERSION + "p13"  # keep in step with PROTOCOL
+const PROTOCOL := 16
+const WIRE_VERSION := VERSION + "p16"  # keep in step with PROTOCOL
 # Public servers (the PUBLIC SERVERS tab, mp_ui._build_servers): off for now. The code
 # stays; set this to true to bring the tab and public lobbies back.
 const PUBLIC_SERVERS := true
@@ -47,6 +47,7 @@ var _last_scene: Node = null
 var _world_rx := {}
 var _pending_world: Variant = null
 var _mp_world_load := false  # client is loading a world sent by the host
+var _host_game: Variant = null  # (F87) the host's game version from its world ({"build", "text"})
 var _world_watch: Node = null
 var _steam_hosting := false  # waiting for our own lobby to be created
 var _steam_joining := false  # we asked to join someone else (Steam also
@@ -68,15 +69,9 @@ func _ready() -> void:
 	ui.mp = self
 	add_child(ui)
 	# (2026-11-15) smooth belt drawing on this PC (needs the NEEDLE PARTY belt core, setting belt_smooth)
-	belt_draw = load(base_dir + "/mp_belt_draw.gd").new()
-	belt_draw.name = "MPBeltDraw"
-	belt_draw.mp = self
-	add_child(belt_draw)
+	belt_draw = _belt_module("/mp_belt_draw.gd", "MPBeltDraw")
 	# (2026-11-15, test) the guest's drawer for the host's belt rows (script replay; off until mp_belts turns it on)
-	belt_show = load(base_dir + "/mp_belt_show.gd").new()
-	belt_show.name = "MPBeltShow"
-	belt_show.mp = self
-	add_child(belt_show)
+	belt_show = _belt_module("/mp_belt_show.gd", "MPBeltShow")
 	multiplayer.peer_connected.connect(_on_peer_connected)
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
 	multiplayer.connected_to_server.connect(_on_connected)
@@ -311,15 +306,13 @@ func _keep_yard_running() -> void:
 			if bool(cfg.get("pause_in_menu")):
 				_pause_saved = true
 				cfg.set("pause_in_menu", false)
-				if cfg.has_signal("pause_in_menu_changed"):
-					cfg.emit_signal("pause_in_menu_changed", false)
+				_tell_pause_setting(cfg, false)
 			elif _pause_saved == null:
 				_pause_saved = false
 		elif _pause_saved != null:
 			if _pause_saved:
 				cfg.set("pause_in_menu", true)
-				if cfg.has_signal("pause_in_menu_changed"):
-					cfg.emit_signal("pause_in_menu_changed", true)
+				_tell_pause_setting(cfg, true)
 			_pause_saved = null
 	# safety net: the menu paused the tree anyway
 	if want and get_tree().paused:
@@ -329,6 +322,47 @@ func _keep_yard_running() -> void:
 			_pause_menu = _find_pause_menu(get_tree().current_scene)
 		if _pause_menu != null and _pause_menu.has_method("is_open") and bool(_pause_menu.call("is_open")):
 			get_tree().paused = false
+
+
+# (F83) The two belt drawers read the game's belt drawer by name. If a game update still breaks one
+# so it does not load, it stays off and the rest of the mod runs (every V20.4 log of 1.3.1 had
+# "Required object rp_child is null" here: a failed script was added as a child).
+func _belt_module(file: String, node_name: String) -> Node:
+	var sc: Variant = load(base_dir + file)
+	if not (sc is Script) or not (sc as Script).can_instantiate():
+		trace.note("%s did not load on this game build: off" % file.get_file())
+		return null
+	var n: Variant = (sc as Script).new()
+	if not (n is Node):
+		return null
+	(n as Node).name = node_name
+	(n as Node).set("mp", self)
+	add_child(n as Node)
+	return n as Node
+
+
+# (F84) The game's "pause in menu" changed: told to every listener that is in the scene tree. A pause
+# menu of a world that is going away is still listening and asked the tree it is no longer in
+# ("Parameter data.tree is null" in pause_menu._hold_yard, public logs on V20.4).
+func _tell_pause_setting(cfg: Node, on: bool) -> void:
+	if not cfg.has_signal("pause_in_menu_changed"):
+		return
+	# the listeners outside the tree are taken off for the moment and put back with their own flags;
+	# the rest get the signal from the engine as before (one-shot, deferred... as they asked)
+	var away: Array = []
+	for c in cfg.get_signal_connection_list("pause_in_menu_changed"):
+		var cb: Variant = c.get("callable")
+		if not (cb is Callable) or not (cb as Callable).is_valid():
+			continue
+		var o: Variant = (cb as Callable).get_object()
+		if o is Node and not (o as Node).is_inside_tree():
+			away.append([cb, int(c.get("flags", 0))])
+	for e in away:
+		cfg.disconnect("pause_in_menu_changed", e[0])
+	cfg.emit_signal("pause_in_menu_changed", on)
+	for e in away:
+		if (e[0] as Callable).is_valid() and not cfg.is_connected("pause_in_menu_changed", e[0]):
+			cfg.connect("pause_in_menu_changed", e[0], e[1])
 
 
 func _find_pause_menu(n: Node) -> Node:
@@ -407,6 +441,7 @@ func _start_world_sync(world: Node) -> void:
 		phase = Phase.IN_WORLD
 		world_sync.place_at_spawn()
 		ui.notify(t("connected_yard"))
+		_check_game()
 		_rx_client_ready.rpc_id(1)
 
 
@@ -457,6 +492,62 @@ func linked() -> bool:
 	var p := multiplayer.multiplayer_peer
 	return p != null and not (p is OfflineMultiplayerPeer) \
 		and p.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTED
+
+
+# (F85) A guest's word to the host (an RPC of this node to peer 1), only over a real link. With the
+# engine's offline peer (a link that just dropped, or a guest left alone in the host's world) id 1 is
+# this PC: the word went to itself ("RPC '_rx_prop_board' on yourself is not allowed", 208 times in one
+# public log, also `_rx_state_delta`). On the host nothing is sent either. Counted, one trace note per
+# 5 s at most.
+var to_host_skipped := 0
+var _to_host_note_at := -100000
+
+
+# (F89) Game build 27482856 runs its factory step (belt rows, the machines on its core) on a thread
+# of its own, joined at its FactoryJoin node (process priority 99). The mod's nodes (priority 0) and
+# its network words run before that, while the step may still run: measured, the host 1 frame in 3
+# (up to 9 ms), a guest right after joining (steps of 60 ms). A belt row put in or taken off, or a
+# core machine's field or switch set, in that window collides with the step: the core's
+# "k < 0 || k > n_rows()" on guests right after joining (2 of 20 gates), maybe also the guests' heap
+# crash in the game's belt core. The game's own way: join the step first (FactoryClock.join_now()).
+# Called before each such change. Nothing where the game has no factory clock (the demo, older
+# builds). (F91) No "once a frame" memo any more: a network word joins before the game posts the
+# frame's step (FactoryPost, first in _process), and the memo then let the mod's own nodes skip the
+# join of that new step. A join with no step running costs a few microseconds.
+var factory_joins := 0      # joins asked
+var factory_waits := 0      # of them, the step was still running (the join waited over 0.2 ms)
+var factory_wait_us := 0    # the longest wait
+var _fc_cls: Variant = null
+var _fc_looked := false
+
+func factory_join() -> void:
+	if not _fc_looked:
+		_fc_looked = true
+		for c in ProjectSettings.get_global_class_list():
+			if String(c.get("class", "")) == "FactoryClock":
+				var sc: Variant = load(String(c.get("path", "")))
+				if sc is Script and (sc as Script).has_script_method("join_now"):
+					_fc_cls = sc
+				break
+	if _fc_cls == null:
+		return
+	var t0 := Time.get_ticks_usec()
+	(_fc_cls as Object).call("join_now")
+	var us := Time.get_ticks_usec() - t0
+	factory_joins += 1
+	if us > 200:
+		factory_waits += 1
+		factory_wait_us = maxi(factory_wait_us, us)
+
+func to_host(method: StringName, args: Array = []) -> void:
+	if not is_host and linked():
+		callv("rpc_id", [1, method] + args)
+		return
+	to_host_skipped += 1
+	var now := Time.get_ticks_msec()
+	if trace != null and now - _to_host_note_at >= 5000:
+		_to_host_note_at = now
+		trace.note("word to the host not sent (%s): %s" % ["we are the host" if is_host else "no link", method])
 
 
 # ---------------------------------------------------------------- Steam session
@@ -764,6 +855,8 @@ func leave(reason: String = "") -> void:
 		for pid in players.keys():
 			if int(pid) != 1:
 				world_sync.forget_peer(int(pid))
+	if was_in_mp_world:
+		_world_going()
 	if multiplayer.multiplayer_peer != null and not (multiplayer.multiplayer_peer is OfflineMultiplayerPeer):
 		multiplayer.multiplayer_peer.close()
 	multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
@@ -841,6 +934,25 @@ func _on_peer_connected(id: int) -> void:
 	trace.note("peer %d connected" % id)
 	if is_host:
 		print("[MPMod] peer %d connected" % id)
+		_drop_if_silent(id)
+
+
+# (2026-11-21, #70) A peer that says no hello is not one of ours (another mod's client in a public
+# lobby: its RPCs went to a node we do not have, ~900 errors in the host's log) and our kick would
+# not reach it: cut it off. Our own guests say hello as soon as they are connected.
+const HELLO_WAIT_S := 10.0
+var hello_drops := 0   # (test tools) peers cut off for saying no hello
+
+
+func _drop_if_silent(id: int) -> void:
+	var mpp := multiplayer.multiplayer_peer
+	await get_tree().create_timer(HELLO_WAIT_S).timeout
+	if not is_host or mpp == null or mpp != multiplayer.multiplayer_peer or players.has(id) \
+			or not (id in multiplayer.get_peers()):
+		return
+	trace.note("peer %d said no hello in %d s: cut off" % [id, int(HELLO_WAIT_S)])
+	hello_drops += 1
+	mpp.disconnect_peer(id)
 
 
 func _on_peer_disconnected(id: int) -> void:
@@ -903,7 +1015,9 @@ func _rx_hello(pname: String, ver: String) -> void:
 		return
 	var id := multiplayer.get_remote_sender_id()
 	if ver != WIRE_VERSION:
+		trace.note("peer %d has another version: turned away" % id)
 		_rx_kick.rpc_id(id, t("version_mismatch") % [WIRE_VERSION, ver])
+		_drop_later(id)   # (#70) asked to leave, then cut off (as a ban)
 		return
 	if bans.has(_ban_key(id, pname)):
 		trace.note("banned player %d turned away" % id)
@@ -984,6 +1098,14 @@ func clear_bans() -> void:
 	ui.refresh()
 
 
+# A guest's copy of the host's world goes next (we leave, or the host went back to its menu): the
+# items leaving it are not ours to log or send (mp_props.leaving). No reset needed: the module goes
+# with that world.
+func _world_going() -> void:
+	if world_sync != null and world_sync.props_sync != null and is_instance_valid(world_sync.props_sync):
+		world_sync.props_sync.set("leaving", true)
+
+
 @rpc("authority", "call_remote", "reliable")
 func _rx_players(list: Dictionary) -> void:
 	_trace("players", list.size())
@@ -998,6 +1120,7 @@ func _rx_players(list: Dictionary) -> void:
 		SaveManager.block_save = false
 		SaveManager.use_player_saves()
 		ui.notify(t("host_back_menu"))
+		_world_going()
 		get_tree().change_scene_to_file(MENU_SCENE)
 	elif not is_host and players.has(1) and phase == Phase.LOBBY:
 		if str(players[1].get("state", "")) != "world":
@@ -1014,6 +1137,13 @@ func _rx_client_ready() -> void:
 	if players.has(id):
 		players[id]["state"] = "world" if in_world() else "lobby"
 		_rx_players.rpc(players)
+	# (F66) Its world is new (first join, RESYNC, a new pile), so its belt module starts with an
+	# empty field cache. The stream entry we may still hold for it says "this guest has every
+	# row's fields": it goes, and the module's own ask makes a fresh one (this RPC and the ask are
+	# reliable on the same channel, so the ask comes after). Public 1.3.1: replay went off ~1 s
+	# after a world re-send ("N rows without their fields") and stayed off until the next one.
+	if world_sync != null and world_sync.belts_sync != null and is_instance_valid(world_sync.belts_sync):
+		world_sync.belts_sync.stream_ask(id, false)
 	if world_sync != null:
 		world_sync.send_full_sync(id)
 	ui.refresh()
@@ -1039,6 +1169,12 @@ func send_chat(text: String) -> void:
 func send_world(id: int) -> void:
 	if world_sync == null:
 		return
+	# (F94) The whole world is read for the joining guest (every building's row, belts with their
+	# rows, machines, items): with the game's factory step joined, as the game's own save does. It
+	# may still run on its thread at this point (F89). Two hosts crashed right here on 17 and 18
+	# December (public 1.3.1 on V20.4, the trace ends at "world from the game's save adds" and at
+	# "rx client_ready" after slow belt reads), no error before. Not reproduced.
+	factory_join()
 	var payload: Dictionary = world_sync.build_payload(id)
 	var raw := var_to_bytes(payload)
 	var packed := raw.compress(FileAccess.COMPRESSION_ZSTD)
@@ -1101,6 +1237,7 @@ func _enter_mp_world(payload: Dictionary) -> void:
 	_world_watch = null
 	# before the yard loads, so splitters are built the host's way
 	apply_rules(payload.get("mp_rules"))
+	_host_game = payload.get("mp_game")
 	SaveManager.use_scratch_dir(SESSION_DIR)
 	var path := SaveManager.slot_path(0)
 	var f := FileAccess.open(path, FileAccess.WRITE)
@@ -1757,6 +1894,15 @@ func _rx_board(key: String, id: int, i: int, n: int, raw_size: int, piece: Packe
 	world_sync.boards_sync.on_piece(key, id, i, n, raw_size, piece)
 
 
+# (F61) host -> guests: which item waits at which belt door (doors_sync puts a stand-in there).
+@rpc("authority", "call_remote", "reliable", 0)
+func _rx_door_items(items: Array) -> void:
+	_trace("door_items", items.size())
+	if world_sync == null or world_sync.get("doors_sync") == null:
+		return
+	world_sync.doors_sync.on_items(items)
+
+
 @rpc("authority", "call_remote", "reliable", 0)
 func _rx_contract(state: Dictionary) -> void:
 	_trace("contract", state.size())
@@ -2002,6 +2148,44 @@ func game_branch() -> String:
 		name = ""
 	_branch_cache = name
 	return name
+
+
+# (F87) The game's own version text ("V66 Early Access V20.4 full"), "" when the build has none.
+func game_text() -> String:
+	var cfg := get_node_or_null("/root/Cfg")
+	if cfg != null and cfg.has_method("build_string"):
+		return str(cfg.call("build_string"))
+	return ""
+
+
+# (F87) A guest on another game version than the host's: buildings the other version does not
+# have are missing, and errors follow (public logs: a V19.17 guest with a V20.3 host, 48 errors and
+# "builds differ" for the whole session, no word to the players). The guest is told once, the log
+# says both versions. Nothing is refused: Steam updates do not reach both PCs at the same minute.
+func _check_game() -> void:
+	if not (_host_game is Dictionary):
+		return   # a host before 1.3.2 does not say
+	var hb := str((_host_game as Dictionary).get("build", ""))
+	var ht := str((_host_game as Dictionary).get("text", ""))
+	var mb := game_build()
+	var mt := game_text()
+	var differs := (hb != "" and mb != "" and hb != mb) or ((hb == "" or mb == "") and ht != "" and mt != "" and ht != mt)
+	if not differs:
+		return
+	var host_v := _short_version(ht, hb)
+	var my_v := _short_version(mt, mb)
+	if trace != null:
+		trace.note("game version differs: host %s, here %s" % [host_v, my_v])
+	ui.notify(t("game_differs") % [host_v, my_v])
+
+
+# "V66 Early Access V20.4 full" + "27482856" -> "V20.4 (27482856)"
+func _short_version(text: String, build: String) -> String:
+	var found := RegEx.create_from_string("V\\d+\\.\\d+(?:\\.\\d+)?").search_all(text)
+	var v := (found[-1] as RegExMatch).get_string() if not found.is_empty() else text
+	if build != "":
+		return "%s (%s)" % [v, build] if v != "" else build
+	return v if v != "" else "?"
 
 
 # (belt replay L2) The game's Steam build id ("26646592"): the appmanifest next to steamapps/common

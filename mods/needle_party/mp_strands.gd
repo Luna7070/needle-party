@@ -50,13 +50,13 @@ func shutdown() -> void:
 		var b: Variant = _ghost[sid]
 		if b != null and is_instance_valid(b) and live != null:
 			_revive(b)
-			live.consume(b)
+			_consume(b)
 	_ghost.clear()
 	for pid in _hands:
 		for b in _hands[pid]:
 			if b != null and is_instance_valid(b) and live != null:
 				_revive(b)
-				live.consume(b)
+				_consume(b)
 	_hands.clear()
 	_mine.clear()
 	_sent.clear()
@@ -113,6 +113,24 @@ func _on_body_left(b: Node) -> void:
 	for key in ["mp_ghost", "mp_gid", "mp_sid"]:
 		if b.has_meta(key):
 			b.remove_meta(key)
+
+
+# (F91) Every straw this mod takes or makes goes through these two: the game's factory step first.
+# A host's "straw gone" word took a guest's copy while the game's belt work of that step was still to
+# run; taking the straw ran it, inside the straw's removal from the tree. A belt there took other
+# straws then, and they could not leave the tree ("Parent node is busy adding/removing children"):
+# they went back to the game's pool still in the tree, and the next shovel scoop failed ("already
+# has a parent"; two straws on one body). Seen in guest logs of 18 December (public 1.3.1, V20.4).
+func _consume(b: Variant) -> void:
+	if mp != null and is_instance_valid(mp):
+		mp.factory_join()
+	live.consume(b)
+
+
+func _spawn(at: Variant, basis: Variant, vel: Variant, color: Variant, visual: Variant) -> Variant:
+	if mp != null and is_instance_valid(mp):
+		mp.factory_join()
+	return live.call("spawn", at, basis, vel, color, visual)
 
 
 func _new_sid() -> int:
@@ -330,7 +348,7 @@ func on_add(sender: int, adds: Array) -> void:
 		if _ghost.has(sid) or _mine.has(sid):
 			continue
 		var xf: Transform3D = row[1]
-		var b: Variant = live.spawn(xf.origin, xf.basis, Vector3.ZERO, row[2], true)
+		var b: Variant = _spawn(xf.origin, xf.basis, Vector3.ZERO, row[2], true)
 		if b == null:
 			continue
 		b.set_meta("mp_ghost", true)
@@ -388,7 +406,7 @@ func _drop_ghost(sid: int) -> void:
 	_owner.erase(sid)
 	if b != null and is_instance_valid(b) and live != null:
 		_revive(b)
-		live.consume(b)
+		_consume(b)
 
 
 # A "visual only" straw is taken out of the physics world entirely. These
@@ -438,9 +456,9 @@ func set_hand(pid: int, count: int) -> void:
 		var b: Variant = held.pop_back()
 		if b != null and is_instance_valid(b):
 			_revive(b)
-			live.consume(b)
+			_consume(b)
 	while held.size() < count:
-		var b: Variant = live.spawn(Vector3.ZERO, Basis(), Vector3.ZERO,
+		var b: Variant = _spawn(Vector3.ZERO, Basis(), Vector3.ZERO,
 			Color(0.86, 0.74, 0.4), true)
 		if b == null:
 			break
@@ -579,7 +597,7 @@ func _check_belt_takes() -> void:
 		var took: bool = belt != null and is_instance_valid(belt) \
 			and int((belt as Object).call("strand_load")) > int(e[3])
 		if took:
-			mp._rx_straw_board.rpc_id(1, int(e[0]), e[1])
+			mp.to_host(&"_rx_straw_board", [int(e[0]), e[1]])
 		else:
 			gone.append(int(e[0]))
 	if gone.size() > 0:
@@ -601,7 +619,7 @@ func on_board(sender: int, sid: int, at: Vector3) -> void:
 		return
 	# no copy here (it never came near us): a fresh straw of ours at that spot
 	if live.has_method("spawn"):
-		live.call("spawn", at + Vector3.UP * 0.05, Basis(), Vector3.ZERO, Color(0.86, 0.74, 0.4), false)
+		_spawn(at + Vector3.UP * 0.05, Basis(), Vector3.ZERO, Color(0.86, 0.74, 0.4), false)
 
 
 func on_claim(sender: int, sid: int) -> void:
@@ -614,7 +632,7 @@ func on_claim(sender: int, sid: int) -> void:
 		if is_instance_valid(mine) and live != null:
 			if mine.has_meta("mp_sid"):
 				mine.remove_meta("mp_sid")
-			live.consume(mine)
+			_consume(mine)
 		return
 	_drop_ghost(sid)
 

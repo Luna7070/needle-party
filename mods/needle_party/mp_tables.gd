@@ -327,7 +327,7 @@ func _process_inner(delta: float) -> void:
 			mp._rx_table.rpc(name, d)
 		else:
 			_own_sent[name] = [h, Time.get_ticks_msec()]
-			mp._rx_table.rpc_id(1, name, d)
+			mp.to_host(&"_rx_table", [name, d])
 
 
 # The small tables the players edit by hand: what went where, in the log.
@@ -385,7 +385,7 @@ func _send_market_sales() -> void:
 			more[id] = up
 	_market_seen = sold.duplicate()
 	if not more.is_empty():
-		mp._rx_market_sale.rpc_id(1, more, (d as Dictionary).get("ever", []), (d as Dictionary).get("flat_ever", []))
+		mp.to_host(&"_rx_market_sale", [more, (d as Dictionary).get("ever", []), (d as Dictionary).get("flat_ever", [])])
 
 
 func _note_market() -> void:

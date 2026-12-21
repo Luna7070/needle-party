@@ -126,7 +126,7 @@ func on_state(s: Dictionary) -> void:
 		var sid := str(id)
 		if not done.has(sid) and DeliveryBook.index_of(sid) >= 0:
 			done[sid] = true
-			mp._rx_contract_sign.rpc_id(1, sid)
+			mp.to_host(&"_rx_contract_sign", [sid])
 	var theirs: Array = done.keys()
 	theirs.sort()
 	var ours: Array = []

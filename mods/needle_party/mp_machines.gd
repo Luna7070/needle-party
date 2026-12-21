@@ -88,6 +88,8 @@ const FIELDS := {
 		"drive_blocked"],
 	"pelletizers": ["switched_off", "throw_distance", "stored", "head_yaw", "_jam", "pending_needles", "iron_points", "copper_points", "poured",
 		"_grind", "_cycle", "_holding", "starved_for", "furnace_heat",
+		# (F81) game build 27482856: the count of pellets thrown (the panel's), the guest's core is held
+		"thrown",
 		# the smelter's working state, see _drive_smelter
 		"_load_clock", "_heat_clock", "_pour_clock", "_casting_metal", "_gripped", "_released",
 		"_held_out", "activity", "_load_rate", "_heat_rate", "_cast_rate", "_handoff_at", "_cast_length"],
@@ -148,7 +150,9 @@ const FIELDS := {
 		# how many more, lorry bed or doorway (only depot drones have these; null elsewhere)
 		"errand", "_fetch_short", "_bed_at", "_bed_refused",
 		# (2026-11-14) made up: 1 while the claws hold something (its status line counts it on board)
-		"_held_on"],
+		"_held_on",
+		# (2026-11-20, #54) a depot drone's upgrade: tier 1 / paid 1300 on the host was tier 0 on a guest
+		"tier_index"],
 	"hay_excavators": ["switched_off", "throw_distance", "dug", "thrown", "aimed", "aim_yaw", "aim_pitch", "aim_intake",
 		# (2026-11-14) its work state and load: a guest's stopped copy kept the state it was loaded
 		# with and showed "NOTHING MORE IN REACH" (or "SET ME UP") while the host's dug away
@@ -202,8 +206,9 @@ const SETTINGS := {
 	# (2026-11-14) throw_limit_hit: the panel's reset (rake_panel sets it false) has to reach the host
 	"piston_rakes": ["switched_off", "throw_distance", "_drive", "throw_limit_hit"],
 	"pelletizers": ["switched_off", "throw_distance", "head_yaw", "_jam"],
-	"robotic_arms": ["switched_off", "accept_mask", "tier_index", "pick_order", "_links"],
-	"scanners": ["switched_off", "tier_index", "cannon_yaw", "cannon_throw"],
+	# (2026-11-20, #54) paid_cost with the tier: an upgrade a guest bought, like the radars'
+	"robotic_arms": ["switched_off", "accept_mask", "tier_index", "paid_cost", "pick_order", "_links"],
+	"scanners": ["switched_off", "tier_index", "paid_cost", "cannon_yaw", "cannon_throw"],
 	"hay_lifts": ["down", "head_turn"],
 	"power_poles": ["line_name", "links_at", "cuts_at"],
 	"compressors": ["switched_off", "_jam"],
@@ -217,7 +222,7 @@ const SETTINGS := {
 	"needle_radars": ["phase", "tier_index", "paid_cost"],
 	"work_lamps": ["brightness", "_off", "tint", "sensor_auto", "sensor_on", "sensor_off", "sensor_dark", "paint"],
 	# full game additions (see FIELDS)
-	"hay_drones": ["switched_off", "mode", "zone_at", "zone_r", "drop_at", "drop_kind", "takes"],
+	"hay_drones": ["switched_off", "mode", "zone_at", "zone_r", "drop_at", "drop_kind", "takes", "tier_index", "paid_cost"],
 	"hay_excavators": ["switched_off", "throw_distance", "aimed", "aim_yaw", "aim_pitch", "aim_intake"],
 	"skyline_cranes": ["switched_off", "zone_at", "zone_radius", "feed_rate", "feed_full"],
 	"pipe_pumps": ["switched_off"],
@@ -228,9 +233,24 @@ const SETTINGS := {
 const MIXED_GROUPS := ["extras", "belt_gates", "switch_boxes", "fixtures", "belt_poles"]
 
 
+# (2026-11-20, #54) what a building cost and whether it was a gift (the game's refund reads them):
+# a building the other player put down was priced on this PC as the first of its kind, and a later
+# change (an upgrade) never crossed. Every machine list with fields carries them; a machine
+# without them skips them.
+const PRICE_FIELDS := ["paid_cost", "gift"]
+var _fields_cache := {}
+
 func _fields_of(group: String) -> Array:
 	if FIELDS.has(group):
-		return FIELDS[group]
+		var c: Variant = _fields_cache.get(group)
+		if c == null:
+			var out: Array = (FIELDS[group] as Array).duplicate()
+			for f in PRICE_FIELDS:
+				if not out.has(f):
+					out.append(f)
+			_fields_cache[group] = out
+			c = out
+		return c
 	return _mixed_fields(group)
 
 
@@ -342,6 +362,7 @@ func _rescan() -> void:
 		return
 	var ws: Node = mp.world_sync
 	var groups: Array = ws.get_script().get_script_constant_map().get("CLIENT_FROZEN", [])
+	var trs := Time.get_ticks_usec()
 	_nodes.clear()
 	_group.clear()
 	# (The part lists used to be thrown away here every 2 s, so the next pose
@@ -371,12 +392,19 @@ func _rescan() -> void:
 					_watch_sales(s as Node)
 				else:
 					_note_stand(s as Node)
+	var tr1 := Time.get_ticks_usec()
+	mp.perf("machines.rescan.lists", tr1 - trs)
 	_rescan_mixed(ws)
+	var tr2 := Time.get_ticks_usec()
+	mp.perf("machines.rescan.mixed", tr2 - tr1)
 	_rescan_deco(ws, groups + SETTINGS_ONLY + MIXED_GROUPS)
+	var tr3 := Time.get_ticks_usec()
+	mp.perf("machines.rescan.deco", tr3 - tr2)
 	_refresh_parts()
 	# (2026-11-13) the same machines as last time (the usual case): nothing to forget, and
 	# the 18 lists below need no walk
 	var sig := hash(_nodes.keys())
+	mp.perf("machines.rescan.sig", Time.get_ticks_usec() - tr3)
 	if sig == _nodes_sig and _nodes.size() == _nodes_n:
 		return
 	_nodes_sig = sig
@@ -521,7 +549,40 @@ const KIND_FIELDS := {
 	"biogas_digester": ["switched_off", "fuel", "fed_kw", "unplugged", "tank", "water", "_net_sat", "_burning", "recipe", "mode", "setting"],
 	"power_box": ["line_name", "links_at", "cuts_at"],
 	"wall_outlet": ["line_name", "links_at", "cuts_at"],
+	# (2026-12-19, F98) game update V20: walls, roofs and platforms take a finish (`mat`) and paint
+	# per part or per tile, a wall's bays can be swapped (door, window, belt port), a platform has
+	# glass and floor marks, and fairy lights have colours and a brightness. Only `paint` (and a light
+	# string's switch and pattern) went over; the rest stayed on the PC that set it.
+	"yard_wall": ["paint", "mat", "_part_paints", "_part_mats", "_swaps"],
+	"roof": ["paint", "mat", "glass", "_part_paints"],
+	"platform": ["paint", "mat", "glass", "_tile_mats", "_tile_paints", "_deck_marks"],
+	"light_string": ["switched_off", "mode", "colours", "swatch", "brightness", "paint"],
 }
+# (F98) settings the game keeps as one row and loads as a whole: field -> [read, load]. The load
+# replaces what was there (an empty row clears it, measured in copies).
+const ROW_FIELDS := {
+	"_part_paints": ["part_paints_row", "load_part_paints"],
+	"_part_mats": ["part_materials_row", "load_part_materials"],
+	"_swaps": ["swaps_row", "read_swaps"],
+	"_tile_mats": ["tile_materials_row", "load_tile_materials"],
+	"_tile_paints": ["tile_paints_row", "load_tile_paints"],
+	"_deck_marks": ["marks_row", "load_marks"],
+}
+# (F98, F99) The paint gun's work (paint, finish, glass, per part / per tile, swapped bays) and a fitting's
+# parameter block (`_p`: a sign's text, a ramp's form): not a panel switch, and every wall, roof, platform
+# and fixture near a player has some. In the host's fast settings pass (0.1 s) F98's rows doubled the pass
+# with 400 walls in reach (frames over 4 ms in 10 s: 5-9 -> 29-41, peak 5 -> 7-8 ms), and a guest's edit
+# pass (0.05 s) read paint and `_p` of all of them already before F98 (peaks 9-11 ms, 45 frames over 4 ms
+# in 10 s; 12 ms with F98). The host sends these from its rolling full pass (every FIELD_TICK, spread
+# over frames); a guest reads them for a near building every SLOW_SPREAD-th edit tick, spread over the ticks.
+const SLOW_SETTINGS := ["paint", "_p", "mat", "glass", "_part_paints", "_part_mats", "_swaps", "_tile_mats",
+	"_tile_paints", "_deck_marks"]
+const SLOW_SPREAD := 10   # edit ticks (EDIT_TICK 0.05 s): 0.5 s
+var _edit_spread := 0
+var _edit_all_spread := 0 # the same for the whole-yard turn (mouse free, every EDIT_FREE_ALL-th tick): its own
+                          # count, or with one count only the keys at even places got their turn there
+var _edit_turn_all := false
+var _edit_near_n := 0     # how many keys at the head of the last _edit_turn() are the near list
 # what to call after new values are in, so the fitting shows them
 const KIND_REFRESH := {
 	"yard_light": ["_apply", "apply_tilt"],
@@ -546,7 +607,11 @@ func _paintable(n: Node) -> bool:
 
 # Everything in the yard's other lists that has settings or paint, filed as
 # "d:<script>": runs on every PC, only its settings travel.
+var _deco_group := {}   # node instance id -> "d:<kind>", or "" for nothing to watch
+
 func _rescan_deco(ws: Node, taken: Array) -> void:
+	if _deco_group.size() > 20000:
+		_deco_group.clear()
 	var lists: Array = ws.get_script().get_script_constant_map().get("BUILD_ARRAYS", [])
 	for group in lists:
 		if taken.has(group):
@@ -557,10 +622,16 @@ func _rescan_deco(ws: Node, taken: Array) -> void:
 		for n in arr:
 			if not (n is Node3D) or not is_instance_valid(n):
 				continue
-			var kind := _kind_of(n)
-			if not KIND_FIELDS.has(kind) and not _paintable(n):
+			# (2026-11-20, #45) its group once per node (its script stays): the kind text and the
+			# paint check for every belt and wall of the yard were 5-6 ms every 2 s on the host
+			var id := (n as Node).get_instance_id()
+			var g: Variant = _deco_group.get(id)
+			if g == null:
+				var kind := _kind_of(n)
+				g = "d:" + kind if KIND_FIELDS.has(kind) or _paintable(n) else ""
+				_deco_group[id] = g
+			if g == "":
 				continue
-			var g := "d:" + kind
 			var key := _key(g, n)
 			_nodes[key] = n
 			_group[key] = g
@@ -655,7 +726,10 @@ func _parts_of(key: String) -> Array:
 		# afterwards walked up to the machine again for every part and counted
 		# siblings at every level: 5-10 ms for one big machine. Same names.
 		var paths := PackedStringArray()
+		var twk := Time.get_ticks_usec()
 		_walk_named(base, "", out, paths, "_claw_straw" in base)
+		if mp != null:
+			mp.perf("machines.walk", Time.get_ticks_usec() - twk)
 		# A part is named by where it hangs, not by its place in the list: the
 		# game adds and removes nodes of its own (alert markers, dust, range
 		# rings), and a machine with one more of those would otherwise hand
@@ -867,6 +941,13 @@ func _process_inner(delta: float) -> void:
 		_scan_offset_done = true
 		_scan_t = -1.0
 	if not mp.is_host:
+		# (F95) everything below sets or reads the guest's machines (fields, the generators' made_kw,
+		# the panel rescan): the game's setters and getters finish its factory step when it still runs,
+		# and its tails then ran inside our update (guest logs of 17-19 December, public 1.3.x on V20.4:
+		# "k < 0" in the game's stuck_watch and "!is_inside_tree()" in a scanner's cannon, through
+		# `paper_machine.starved_for`, `hay_generator.made_kw`, `hay_compressor.pending_needles`).
+		# F89 joined only for the fields; the rest ran before the belts' join, or without it.
+		mp.factory_join()
 		var _tp_guest := Time.get_ticks_usec()
 		_drain_poses()
 		mp.perf("machines.drain_poses", Time.get_ticks_usec() - _tp_guest)
@@ -945,11 +1026,18 @@ func _process_inner(delta: float) -> void:
 		if _field_round % int(FIELDS_FULL_TICK / FIELD_TICK) == 0:
 			for k in slice:
 				_vals.erase(k)
-		_send_fields(false, slice)
+		# (2026-11-20, #45) not all in this frame: ~320 machines, belts and walls every 0.1 s were 6-7 ms
+		# in one frame ten times a second on the host. They go a few each frame (_drain_field_todo).
+		_field_todo.append_array(slice)
+		_field_per = per
 		_field_at += per
 		if _field_at >= _field_keys.size():
 			_field_at = 0
 		mp.perf("machines.fullslice", Time.get_ticks_usec() - _tp_slice)
+	if not _field_todo.is_empty():
+		var _tp_todo := Time.get_ticks_usec()
+		_drain_field_todo()
+		mp.perf("machines.fullslice", Time.get_ticks_usec() - _tp_todo)
 	_mouth_t += delta
 	if _mouth_t >= MOUTH_TICK:
 		_mouth_t = 0.0
@@ -982,6 +1070,8 @@ const MID_POSE_EVERY := 2   # 5 a second
 const FAR_POSE_EVERY := 4   # the rest of the yard: 2.5 a second (FULL_SLICES is a multiple of both)
 const NEAR_SHARE_US := 4000 # of POSE_BUDGET_US: the near ones first, the rest for the far ones
 var _due_at := 0            # host: where the far ones carry on next tick
+var pose_one_max_us := 0    # (#45, test tools) the most one machine's poses took in a tick, and its group
+var pose_one_max_group := ""
 
 func _near_within(at: Vector3, watchers: Array, r: float) -> bool:
 	for w in watchers:
@@ -1036,8 +1126,20 @@ func _send_poses() -> void:
 	var step := 0
 	var near_done := 0
 	var due_done := 0
+	# (2026-11-21, #45) sub-timers: picking the machines, their parts (within the budget, but one
+	# machine can go over it), the most one machine took, packing and sending
+	var tpick := Time.get_ticks_usec()
+	mp.perf("machines.poses.pick", tpick - t0)
+	var t_one := tpick
+	var one_us := 0
+	var one_key := ""
 	while step < total:
-		var spent := Time.get_ticks_usec() - t0
+		var t_now := Time.get_ticks_usec()
+		if t_now - t_one > one_us and step > 0:
+			one_us = t_now - t_one
+			one_key = String(keys[step - 1])
+		t_one = t_now
+		var spent := t_now - t0
 		if spent > POSE_BUDGET_US / 2:
 			break
 		if step < n_near and spent > NEAR_SHARE_US / 2:
@@ -1132,6 +1234,20 @@ func _send_poses() -> void:
 		_due_at = (dfirst + due_done) % maxi(1, due_k.size()) if due_done < due_k.size() else 0
 	# from here on _full means: this packet carries a full refresh (reliable)
 	_full = any_full
+	var tparts := Time.get_ticks_usec()
+	mp.perf("machines.poses.parts", tparts - tpick)
+	if step > 0 and tparts - t_one > one_us:
+		one_us = tparts - t_one
+		one_key = String(keys[step - 1])
+	mp.perf("machines.poses.one", one_us)
+	if one_us > pose_one_max_us:
+		pose_one_max_us = one_us
+		pose_one_max_group = String(_group.get(one_key, ""))
+	_send_batch(batch)
+	mp.perf("machines.poses.send", Time.get_ticks_usec() - tparts)
+
+
+func _send_batch(batch: Dictionary) -> void:
 	if batch.is_empty():
 		return
 	if _log and _full:
@@ -1145,8 +1261,11 @@ func _send_poses() -> void:
 		_send_small(batch)
 		return
 	batch["@t"] = _host_ms()
+	var tz := Time.get_ticks_usec()
 	var raw := var_to_bytes(batch)
 	var packed := raw.compress(FileAccess.COMPRESSION_ZSTD)
+	var tr := Time.get_ticks_usec()
+	mp.perf("machines.poses.zip", tr - tz)
 	# One machine's full pose is already bigger than a packet. Sent unreliably,
 	# losing any fragment lost the whole batch, so big batches and the
 	# periodic full refresh go on the reliable channel instead.
@@ -1154,6 +1273,7 @@ func _send_poses() -> void:
 		mp._rx_machines_big.rpc(packed, raw.size())
 	else:
 		mp._rx_machines.rpc(packed, raw.size())
+	mp.perf("machines.poses.rpc", Time.get_ticks_usec() - tr)
 
 
 # Over Steam, in small pieces. Every guest crash over Steam came right after a
@@ -1239,6 +1359,24 @@ func _same(a: Transform3D, b: Transform3D) -> bool:
 # SETTINGS_TICK so a machine or belt turned on or off shows for everybody at
 # once; the full pass (stock, counters) keeps its slower FIELD_TICK.
 var _field_keys: Array = []  # the machines the rolling full pass walks this round
+var _field_todo: Array = []  # host: machines of the full pass not sent yet (a few each frame)
+var _field_per := 0
+const FIELD_TODO_US := 1000    # host: full-pass work per frame
+const FIELD_TODO_STEP := 16
+
+
+func _drain_field_todo() -> void:
+	var t0 := Time.get_ticks_usec()
+	# a backlog (a slow host): all of it, as before
+	if _field_todo.size() > 3 * maxi(_field_per, FIELD_TODO_STEP):
+		_send_fields(false, _field_todo)
+		_field_todo = []
+		return
+	var i := 0
+	while i < _field_todo.size() and Time.get_ticks_usec() - t0 < FIELD_TODO_US:
+		_send_fields(false, _field_todo.slice(i, i + FIELD_TODO_STEP))
+		i += FIELD_TODO_STEP
+	_field_todo = _field_todo.slice(i) if i < _field_todo.size() else []
 var _field_at := 0
 var _field_round := 0
 
@@ -1290,6 +1428,8 @@ func _send_fields_inner(only_settings := false, keys: Array = []) -> void:
 		for f in names:
 			if not near and NEAR_ONLY.has(f):
 				continue
+			if only_settings and SLOW_SETTINGS.has(f):
+				continue   # (F98) in the full pass
 			var _tf := Time.get_ticks_usec()
 			var v: Variant = _get_field(n as Node, f)
 			# nothing that cannot cross the network
@@ -1346,6 +1486,22 @@ var _pose_second := false   # host: this pose pass is the second half of its tic
 const POSE_BUDGET_US := 6000  # machine animation work per pose tick (10 a second), host and guest; 3000 left busy yards with arms updated 2-3 times a second
 const POSE_WALKS := 2          # new part lists built per frame at most
 var _pose_queue: Array = []    # guest: [host key, entry] waiting to be applied
+var _walk_frame := -1          # (2026-11-20, #55) one budget per frame for every part walk:
+var _walk_n := 0               # _ease, _drain_poses and the host's pose pass
+
+
+# May this machine's part list be built (walked) now? Always when it is there already.
+func _walk_ok(key: String) -> bool:
+	if _parts.has(key):
+		return true
+	var f := Engine.get_process_frames()
+	if f != _walk_frame:
+		_walk_frame = f
+		_walk_n = 0
+	if _walk_n >= POSE_WALKS:
+		return false
+	_walk_n += 1
+	return true
 var _pose_at := 0              # host: where the budgeted pose pass carries on
 
 
@@ -1353,17 +1509,14 @@ func _drain_poses() -> void:
 	if _pose_queue.is_empty():
 		return
 	var t0 := Time.get_ticks_usec()
-	var walks := 0
 	var n := 0
 	while n < _pose_queue.size():
 		if Time.get_ticks_usec() - t0 > DRAIN_BUDGET_US:
 			break
 		var e: Array = _pose_queue[n]
 		var key := _local_key(String(e[0]))
-		if key != "" and not _parts.has(key):
-			if walks >= POSE_WALKS:
-				break
-			walks += 1
+		if key != "" and not _walk_ok(key):
+			break
 		_apply_pose(e[0], e[1], float(e[2]) if e.size() > 2 else -1.0)
 		n += 1
 	if n > 0:
@@ -1469,6 +1622,7 @@ func on_fields(batch: Dictionary) -> void:
 func _drain_fields() -> void:
 	if _field_queue.is_empty() and _redraw_due.is_empty():
 		return
+	mp.factory_join()   # (F89) the fields go into the machines: not while the factory step runs
 	var t0 := Time.get_ticks_usec()
 	var done := 0
 	while done < _field_queue.size() and Time.get_ticks_usec() - t0 < FIELD_BUDGET_US:
@@ -1667,7 +1821,16 @@ func _send_edits() -> void:
 	if _theirs.is_empty():
 		return
 	var batch := {}
-	for key in _edit_turn():
+	var turn := _edit_turn()
+	var spread := _edit_spread
+	if _edit_turn_all:
+		_edit_all_spread = (_edit_all_spread + 1) % SLOW_SPREAD
+		spread = _edit_all_spread
+	else:
+		_edit_spread = (_edit_spread + 1) % SLOW_SPREAD
+	var turn_i := -1
+	for key in turn:
+		turn_i += 1
 		var names: Array = _settings_of(String(_group.get(key, "")))
 		if names.is_empty():
 			continue
@@ -1683,8 +1846,12 @@ func _send_edits() -> void:
 		var now := Time.get_ticks_msec()
 		var sent: Dictionary = _edit_sent.get(key, {})
 		var fresh_value := false
+		# (F99) the paint gun's rows: a near building every SLOW_SPREAD-th tick (spread), the rolling rest always
+		var slow_now := turn_i >= _edit_near_n or (turn_i + spread) % SLOW_SPREAD == 0
 		for f in names:
 			if not known.has(f):
+				continue
+			if not slow_now and SLOW_SETTINGS.has(f):
 				continue
 			# a work lamp keeps its switch in _off itself, the other lights do not
 			var v: Variant = (n as Node).get("switched_off") if f == "_off" and "switched_off" in n else _get_field(n as Node, f)
@@ -1718,7 +1885,7 @@ func _send_edits() -> void:
 				_edit_at[key] = now
 	if batch.is_empty():
 		return
-	mp._rx_machine_edit.rpc_id(1, batch)
+	mp.to_host(&"_rx_machine_edit", [batch])
 	_press_marks(batch, "")
 	if _log:
 		print("[MPMACH] guest sent %d machine edits" % batch.size())
@@ -1742,7 +1909,7 @@ func _send_drives() -> void:
 		n.set("_drive_left", 0.0)
 		batch[key] = {"_drive": signf(left)}
 	if not batch.is_empty():
-		mp._rx_machine_edit.rpc_id(1, batch)
+		mp.to_host(&"_rx_machine_edit", [batch])
 		_press_marks(batch, "")
 
 
@@ -1786,12 +1953,16 @@ const EDIT_FREE_ALL := 4
 var _edit_free_n := 0
 
 func _edit_turn() -> Array:
+	_edit_turn_all = false
 	if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
 		_edit_free_n += 1
 		if _edit_free_n >= EDIT_FREE_ALL:
 			_edit_free_n = 0
+			_edit_near_n = _nodes.size()   # (F99) spread like the near list, by its own count
+			_edit_turn_all = true
 			return _nodes.keys()
 		_edit_turn_near()   # keeps the near list fresh (and turns the rolling pass)
+		_edit_near_n = _edit_near.size()
 		return _edit_near.duplicate()
 	return _edit_turn_near()
 
@@ -1812,6 +1983,7 @@ func _edit_turn_near() -> Array:
 				and here.distance_squared_to((n as Node3D).global_position) < EDIT_NEAR * EDIT_NEAR:
 					_edit_near.append(key)
 	var turn: Array = _edit_near.duplicate()
+	_edit_near_n = turn.size()
 	var total := _edit_all.size()
 	if total > 0:
 		var step := mini(total, ceili(float(total) * EDIT_TICK / EDIT_ALL_EVERY))
@@ -1880,6 +2052,7 @@ func _retube(n: Node) -> void:
 func on_edit(from: int, batch: Dictionary) -> void:
 	if not mp.is_host or not mp.players.has(from):
 		return
+	mp.factory_join()   # (F89) a guest's panel change goes into the host's machine: not mid-step
 	_press_marks(batch, " by=guest")
 	var echo := {}
 	for guest_key in batch:
@@ -1996,6 +2169,9 @@ func _unrle(runs: Array) -> Array:
 
 
 func _get_field(n: Node, f: String) -> Variant:
+	if ROW_FIELDS.has(f):
+		var rd: String = ROW_FIELDS[f][0]
+		return n.call(rd) if n.has_method(rd) else null
 	if f == "_sale":
 		return n.get_meta("mp_sale") if n.has_meta("mp_sale") else null
 	if f == "_held_on":
@@ -2173,6 +2349,11 @@ func _apply_jam(n: Node, v: Variant) -> void:
 # Go through the machine's own setter when it has one: several of them repaint
 # lamps or dials from there.
 func _apply_field(n: Node, f: String, v: Variant) -> void:
+	if ROW_FIELDS.has(f):
+		var ld: String = ROW_FIELDS[f][1]
+		if (v is Array or v is PackedInt32Array) and n.has_method(ld):
+			n.call(ld, v)
+		return
 	if f == "_jam":
 		_apply_jam(n, v)
 		return
@@ -2388,6 +2569,10 @@ func _ease(delta: float) -> void:
 		return
 	var step_t := delta / TICK
 	for key in _goal:
+		# (#55) the 2 s rescan forgets some part lists: walked again here a few a frame, not all at
+		# once (7-16 ms frames every 2 s on slow guests). The rest of its walk waits a frame.
+		if not _walk_ok(String(key)):
+			continue
 		var parts := _parts_of(key)
 		var slot := _slot_of(key)
 		var want: Dictionary = _goal[key]
@@ -2406,6 +2591,12 @@ func _ease(delta: float) -> void:
 			var to: Transform3D = walk[1]
 			var t: float = minf(1.0, float(walk[2]) + step_t)
 			walk[2] = t
+			# (#55) the host's full refresh sends parts that stand still too: a part already at its
+			# goal is not written again every frame for the walk's length
+			# (not the stand / shop: _moved_here watches what the game moves there)
+			if from == to and (part as Node3D).transform == to and not SINGLES.has(String(_group.get(key, ""))):
+				done.append(part_id)
+				continue
 			_moved_here(key, int(part_id), part as Node3D)
 			# axis by axis: interpolate_with would pull a skewed part through a
 			# rotation it never had
