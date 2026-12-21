@@ -102,8 +102,22 @@ func _on_changed(b: Node) -> void:
 	_due[b] = SEND_DELAY
 
 
+# A board's strokes, or [] when it has none (not set up yet, or a game build
+# whose board keeps them differently). Never "(b.get("strokes") as Array)":
+# in the game's release build a failed cast is not an error, and calling a
+# method on it read garbage and crashed the host (signal 11 in send_all when a
+# guest joined, 21 Dec 2026).
+func _strokes(b: Node) -> Array:
+	if b == null or not is_instance_valid(b):
+		return []
+	var s: Variant = b.get("strokes")
+	return s if s is Array else []
+
+
 func _send(b: Node, pid: int) -> void:
-	var strokes: Array = b.get("strokes")
+	if not (b.get("strokes") is Array):
+		return
+	var strokes: Array = _strokes(b)
 	var h := hash(strokes)
 	if pid == 0 and int(_known.get(b.get_instance_id(), 0)) == h:
 		return
@@ -124,7 +138,7 @@ func _send(b: Node, pid: int) -> void:
 # Host: a player just came in, show them every board as it is.
 func send_all(pid: int) -> void:
 	for b in _boards():
-		if is_instance_valid(b) and not (b.get("strokes") as Array).is_empty():
+		if is_instance_valid(b) and not _strokes(b).is_empty():
 			_send(b, pid)
 
 
@@ -181,7 +195,7 @@ func _take_held(b: Node) -> void:
 	for stroke in theirs:
 		seen[hash(stroke)] = true
 	var both: Array = theirs.duplicate()
-	for stroke in (b.get("strokes") as Array):
+	for stroke in _strokes(b):
 		if not seen.has(hash(stroke)):
 			both.append(stroke)
 	_show(b, both)
