@@ -2,6 +2,19 @@
 
 All versions need every player on the same version; older ones are refused when joining.
 
+## 1.3.3 (22 December 2026)
+
+- Fixed (game V20): **the host's game crashed as soon as a guest joined a world with a paint board in it.** 1.3.1 and
+  1.3.2 have this fault (seen in five crash logs since 17 December). The game's paint boards keep a picture now
+  instead of a list of strokes, and the mod still asked for the list. Painting while a guest was there hit the same
+  fault.
+- What is painted on a board reaches the other player again on game V20, in both directions. When both paint on one
+  board at the same moment, both strokes stay; only where they paint over the same spot one of them wins, and both
+  players see the same. A board that is moved keeps its picture for the other player, and a guest's strokes are in
+  the host's save. Tested in hidden copies, not yet in a real session.
+- A painting shown from a player's own sketchbook is still seen by that player only. In a session a guest's own
+  sketchbook is not at hand, and a painting the guest keeps there is not in its own game later.
+
 ## 1.3.2 (20 December 2026)
 
 - Game update of 20 December (V20.5, game build 27537364): tested with the test gate and the update tests in

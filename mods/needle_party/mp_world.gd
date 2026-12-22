@@ -1276,6 +1276,8 @@ func on_builds(adds: Array, removes: Array) -> void:
 	_bkeys = _scan_builds()
 	mp.perf("builds.scan", Time.get_ticks_usec() - tb)
 	_builds_dirty = false
+	if boards_sync != null and is_instance_valid(boards_sync):
+		boards_sync.note_places()   # (F102) the boards in it came from the other player, we did not move them
 	_applying_builds = false
 	mp.trace.note("builds end")
 	if _is_client():

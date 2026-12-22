@@ -4,12 +4,12 @@
 # hand-off and every RPC. Per-world syncing lives in mp_world.gd.
 extends Node
 
-const VERSION := "1.3.2"  # full game (app 5160800); older versions are refused at the hello
+const VERSION := "1.3.3"  # full game (app 5160800); older versions are refused at the hello
 # Raised whenever what travels between PCs changes, also between test builds of one
 # version: two TEST zips of 1.2.19 both said "1.2.19", a guest on the newer one waited for
 # belt messages the older host never sent, and every belt jammed. Host and guest must match.
-const PROTOCOL := 16
-const WIRE_VERSION := VERSION + "p16"  # keep in step with PROTOCOL
+const PROTOCOL := 17
+const WIRE_VERSION := VERSION + "p17"  # keep in step with PROTOCOL
 # Public servers (the PUBLIC SERVERS tab, mp_ui._build_servers): off for now. The code
 # stays; set this to true to bring the tab and public lobbies back.
 const PUBLIC_SERVERS := true
