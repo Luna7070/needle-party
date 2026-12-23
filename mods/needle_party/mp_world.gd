@@ -233,6 +233,8 @@ func rebaseline() -> void:
 	_builds_dirty = false
 	_build_fixed.clear()
 	_build_off = 0
+	_own_change.clear()
+	_list_asks.clear()
 	_st_base = _capture_state()
 	_st_pending.clear()
 	_pile_seed = GameState.run_seed
@@ -1155,9 +1157,17 @@ func _flush_builds() -> void:
 	for k in _bkeys:
 		if not cur.has(k):
 			removes.append(_bkeys[k])
+	var was := _bkeys
 	_bkeys = cur
 	if not adds.is_empty() or not removes.is_empty():
 		_flushed_at = Time.get_ticks_msec()
+		if _is_client():
+			for k in was:
+				if not cur.has(k):
+					_own_change[k] = _flushed_at
+			for k in cur:
+				if not was.has(k):
+					_own_change[k] = _flushed_at
 		mp._rx_builds.rpc(adds, removes)
 	if _is_client():
 		_freeze_client_machines()
@@ -1177,6 +1187,14 @@ var _build_check_t := 0.0
 var _build_off := 0            # guest: checks in a row that did not match
 var _build_fixed := {}         # guest: put right once, never touched again
 var _flushed_at := -100000     # when our last builds went out
+# (F108) The host's list is as old as the way it took. One came 36 s after we asked, and the 8 parts our
+# player had put up meanwhile were not in it: they were torn down here and stayed at the host (bug report
+# of 22 December). Our builds and our asks go up in order, so the list knows all we did before the ask
+# and nothing we did after it: that (and the last seconds before the ask) is left alone, the next check
+# looks at it.
+const LIST_WAIT_MS := 60000    # no second ask while one is on its way
+var _own_change := {}          # guest: building key -> when we put it up or took it away (msec)
+var _list_asks: Array = []     # guest: when we asked for lists that have not come yet, oldest first
 
 
 func _bkeys_total() -> int:
@@ -1195,6 +1213,10 @@ func on_builds_check(total: int) -> void:
 	_build_off += 1
 	if _build_off >= 2:
 		_build_off = 0
+		var now := Time.get_ticks_msec()
+		if not _list_asks.is_empty() and now - int(_list_asks.back()) < LIST_WAIT_MS:
+			return
+		_list_asks.append(now)
 		mp.to_host(&"_rx_builds_list_ask")
 
 
@@ -1205,6 +1227,8 @@ func on_builds_list_ask(pid: int) -> void:
 
 
 func on_builds_list(keys: PackedStringArray) -> void:
+	# (F108) lists come in the order we asked
+	var asked: int = int(_list_asks.pop_front()) if not _list_asks.is_empty() else 0
 	if builds == null or _frozen or _applying_builds or _builds_dirty:
 		return
 	if Time.get_ticks_msec() - _flushed_at < BUILD_QUIET_MS:
@@ -1214,16 +1238,30 @@ func on_builds_list(keys: PackedStringArray) -> void:
 	for k in keys:
 		theirs[k] = true
 	var extra: Array = []
+	# what we changed shortly before the ask may still have been going up at the host when it wrote the list
+	var known := asked - BUILD_QUIET_MS
+	var newer := 0
 	for k in _bkeys:
 		if not theirs.has(k) and not _build_fixed.has(k):
+			if _own_change.has(k) and int(_own_change[k]) >= known:
+				newer += 1
+				continue
 			extra.append(k)
 	var missing := PackedStringArray()
 	for k in keys:
 		if not _bkeys.has(k) and not _build_fixed.has(k):
+			if _own_change.has(k) and int(_own_change[k]) >= known:
+				newer += 1
+				continue
 			missing.append(k)
 	mp.trace.note("builds differ from the host: %d extra here %s, %d missing here %s" % [extra.size(), str(extra.slice(0, 4)), missing.size(), str(missing.slice(0, 4))])
+	for k in _own_change.keys():
+		if int(_own_change[k]) < known:
+			_own_change.erase(k)   # every later list knows it
+	if newer > 0:
+		mp.trace.note("builds: %d changed here after we asked, %d ms ago: left alone" % [newer, Time.get_ticks_msec() - asked])
 	if extra.is_empty() and missing.is_empty():
-		_build_off = BUILD_BACK_OFF
+		_build_off = 1 if newer > 0 else BUILD_BACK_OFF
 		return
 	if extra.size() + missing.size() > BUILD_FIX_MAX:
 		_build_off = BUILD_BACK_OFF

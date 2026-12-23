@@ -97,10 +97,18 @@ func _process(_delta: float) -> void:
 # A bigger send buffer: the world goes to a guest in one go and the default
 # 512 KB is less than a big yard, so Steam refused the rest of it.
 const SEND_BUFFER := 8 << 20
+# (F106) Steam sends to one player no faster than this, and its default is 256 KB/s. A host of a very
+# big world makes more than that: the rest waited in the buffer above, up to 36 s (log of 22 December,
+# 2251 buildings). Valve: minimum and maximum always the same value. It is only a limit; a small world
+# sends as little as before. Twice the default and not more: Steam does not measure the line, and a
+# burst (the world at a join) at 1 MB/s is more than a home line of 5 to 8 Mbit/s up carries.
+const SEND_RATE := 512 << 10
 
 func _tune_networking() -> void:
 	_set_global("NETWORKING_CONFIG_P2P_TRANSPORT_ICE_ENABLE", "NETWORKING_CONFIG_P2P_TRANSPORT_ICE_DISABLE")
 	_set_global("NETWORKING_CONFIG_SEND_BUFFER_SIZE", "", SEND_BUFFER)
+	_set_global("NETWORKING_CONFIG_SEND_RATE_MAX", "", SEND_RATE)   # the maximum first
+	_set_global("NETWORKING_CONFIG_SEND_RATE_MIN", "", SEND_RATE)
 
 
 func _set_global(key: String, value_name: String, value: int = 0) -> void:

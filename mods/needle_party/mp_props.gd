@@ -510,6 +510,9 @@ const TAKE_RINGS := [0.0, 0.2, 0.4, 0.7, 1.0, 1.4]
 const TAKE_NEAR := 0.25
 
 func on_belt_take(id: int, kind: int, at: Vector3, seq := -1) -> void:
+	# (F103) a network word: the game's factory step may still run on its thread (F89), and the
+	# take below takes a row off our belt
+	mp.factory_join()
 	# (1.2.19) the very record, by its number, wherever it has got to: the guest's belt
 	# can show it up to a belt or so from ours, and the search around the spot then took
 	# a neighbour of the same kind (the guest's belt kept the wrong one) or nothing at all
@@ -788,7 +791,9 @@ func _on_belt_caught(rb: Node) -> void:
 		return
 	if _mine(id):
 		_boarded[id] = (rb as Node3D).global_transform
-		_hand_rider.call_deferred(rb)
+		# (F104) by its instance id: the belt often frees the item before frame end, and a freed
+		# item in a typed argument made the deferred call fail with an error
+		_hand_rider_later.call_deferred(rb.get_instance_id())
 
 
 func _unbelt(id: int) -> void:
@@ -971,6 +976,13 @@ func _belt_id(path: Node) -> String:
 # at a splitter it went off the path and back to the start over and over. Hand
 # it over now, where it got on, and drop it from our belt: the host's belt
 # carries it from there like the host's own.
+func _hand_rider_later(iid: int) -> void:
+	var o: Variant = instance_from_id(iid)
+	if o == null or not is_instance_valid(o) or not (o is Node):
+		return  # gone already: _on_removed handed it over
+	_hand_rider(o as Node)
+
+
 func _hand_rider(rb: Node) -> void:
 	if rb == null or not is_instance_valid(rb) or not rb.is_inside_tree():
 		return

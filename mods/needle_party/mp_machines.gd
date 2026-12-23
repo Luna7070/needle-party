@@ -1270,8 +1270,10 @@ func _send_batch(batch: Dictionary) -> void:
 	# losing any fragment lost the whole batch, so big batches and the
 	# periodic full refresh go on the reliable channel instead.
 	if _full or packed.size() > BIG_PACKET:
+		mp.sent("machines_big", packed.size())
 		mp._rx_machines_big.rpc(packed, raw.size())
 	else:
+		mp.sent("machines", packed.size())
 		mp._rx_machines.rpc(packed, raw.size())
 	mp.perf("machines.poses.rpc", Time.get_ticks_usec() - tr)
 
@@ -1332,8 +1334,10 @@ func _send_one(batch: Dictionary) -> void:
 	var packed := raw.compress(FileAccess.COMPRESSION_ZSTD)
 	# the periodic full refresh has to arrive; the moves in between may drop
 	if _full:
+		mp.sent("machines_big", packed.size())
 		mp._rx_machines_big.rpc(packed, raw.size())
 	else:
+		mp.sent("machines", packed.size())
 		mp._rx_machines.rpc(packed, raw.size())
 
 

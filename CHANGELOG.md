@@ -2,6 +2,24 @@
 
 All versions need every player on the same version; older ones are refused when joining.
 
+## 1.3.4 (23 December 2026)
+
+- Players now read **who has to update**. When two versions do not fit, both the guest and the host see a message with
+  both versions and what to do (F9, then UPDATE NOW), in all 12 languages. Before, the guest often only read "The host
+  closed the game" and the host read nothing. Players who still have 1.3.0, 1.3.1, 1.3.2 or 1.3.3 see it too when they
+  join a host with this version (tested with 1.3.0, 1.3.1 and 1.3.3 in hidden copies).
+- The note that a new version is out is in your language now. It comes again when you host or join, and after an update
+  it says that the game has to be started again.
+- A guest who joins a host that cannot read its version no longer waits forever.
+- Fixed: in very big worlds over Steam a guest could see everything many seconds late (36 s in one report). The mod may
+  now send up to twice as much per second, and when a guest still does not keep up, the host leaves out repeated belt
+  updates instead of piling them up. Measured in hidden copies on a narrowed line; the higher Steam limit is not yet tested
+  in a real Steam session. With exact belts on, a guest on a line that is too slow can still fall behind.
+- Fixed: in such a world, parts a guest had just built could disappear again for the guest while they stayed for the
+  host.
+- Fixed: two rare error lines on belts (a row taken off while the game's factory step still ran, an item already gone
+  when it was handed over).
+
 ## 1.3.3 (22 December 2026)
 
 - Fixed (game V20): **the host's game crashed as soon as a guest joined a world with a paint board in it.** 1.3.1 and

@@ -226,11 +226,21 @@ func send_all(pid: int = 0) -> void:
 	# (belt replay, L2) guests that take the belt stream get no words of this kind; with none
 	# of them this is exactly the way before
 	var to: Array = []
-	if pid == 0 and not _st_peers.is_empty():
+	if pid == 0:
+		var everyone := true
 		for id in mp.players:
-			if int(id) != 1 and not _st_peers.has(int(id)):
+			if int(id) == 1:
+				continue
+			if _st_peers.has(int(id)):
+				everyone = false
+			elif not mp.keeps_up(int(id)):   # (F107) the next full word has every belt again
+				everyone = false
+				mp.refresh_skipped += 1
+			else:
 				to.append(int(id))
-		if to.is_empty():
+		if everyone:
+			to.clear()
+		elif to.is_empty():
 			return
 	var t0 := Time.get_ticks_usec()
 	var full := pid > 0 or _since >= FULL_TICK
@@ -329,6 +339,7 @@ func send_all(pid: int = 0) -> void:
 		return
 	var raw := var_to_bytes(data)
 	var packed := raw.compress(FileAccess.COMPRESSION_ZSTD)
+	mp.sent("belts_full" if full else "belts", packed.size())
 	if pid > 0:
 		mp._rx_belts.rpc_id(pid, packed, raw.size())
 	elif not to.is_empty():
@@ -2719,6 +2730,7 @@ func _st_send(pid: int, ps: Dictionary, bd: Array, now: int) -> void:
 	if Time.get_ticks_usec() - tpk > 4000 and mp.trace != null:
 		mp.trace.note("belt word big: %d ints, %d bytes raw" % [ints.size(), raw.size()])
 	st_bytes += packed.size()
+	mp.sent("belt_stream", packed.size())
 	st_words += 1
 	var tsd := Time.get_ticks_usec()
 	mp._rx_belt_stream.rpc_id(pid, packed, raw.size())

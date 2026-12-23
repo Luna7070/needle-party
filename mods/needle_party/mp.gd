@@ -4,12 +4,12 @@
 # hand-off and every RPC. Per-world syncing lives in mp_world.gd.
 extends Node
 
-const VERSION := "1.3.3"  # full game (app 5160800); older versions are refused at the hello
+const VERSION := "1.3.4"  # full game (app 5160800); older versions are refused at the hello
 # Raised whenever what travels between PCs changes, also between test builds of one
 # version: two TEST zips of 1.2.19 both said "1.2.19", a guest on the newer one waited for
 # belt messages the older host never sent, and every belt jammed. Host and guest must match.
-const PROTOCOL := 17
-const WIRE_VERSION := VERSION + "p17"  # keep in step with PROTOCOL
+const PROTOCOL := 18
+const WIRE_VERSION := VERSION + "p18"  # keep in step with PROTOCOL
 # Public servers (the PUBLIC SERVERS tab, mp_ui._build_servers): off for now. The code
 # stays; set this to true to bring the tab and public lobbies back.
 const PUBLIC_SERVERS := true
@@ -134,7 +134,8 @@ func _ready() -> void:
 
 
 # ---------------------------------------------------------------- update check
-# Once per start: ask GitHub for the latest release. If it is newer than this
+# At the start, and when hosting or joining later (_remind_update): ask GitHub for
+# the latest release. If it is newer than this
 # copy, the panel shows a button that opens the download page. Nothing is
 # downloaded or installed by the mod itself.
 const RELEASES_API := "https://api.github.com/repos/Luna7070/needle-party/releases/latest"
@@ -143,9 +144,12 @@ var latest_version := ""   # set when a newer release exists
 var latest_zip := ""       # its download, for the UPDATE NOW button
 var latest_digest := ""
 var updater: Node = null
+const UPDATE_LOOK_MS := 600000   # (F105) never asked more often than this
+var _update_looked_ms := 0
 
 
 func _check_for_update() -> void:
+	_update_looked_ms = Time.get_ticks_msec()
 	var http := HTTPRequest.new()
 	http.timeout = 10.0
 	add_child(http)
@@ -166,9 +170,63 @@ func _check_for_update() -> void:
 						latest_zip = str(a.get("browser_download_url", ""))
 						latest_digest = str(a.get("digest", ""))
 			print("[MPMod] update available: %s (this is %s)" % [tag, VERSION])
-			ui.notify(t_or("update_note", "NEEDLE PARTY %s is out - F9 to get it") % tag)
+			ui.notify(t("update_note") % [tag, VERSION])
 			ui.refresh())
 	http.request(RELEASES_API, ["User-Agent: NeedleParty-mod", "Accept: application/vnd.github+json"])
+
+
+# (F105) Hosting, joining, or turned away: say again that a newer version is out. The note at the
+# start is gone after some seconds, and a game open since before the release never saw one.
+func _remind_update() -> void:
+	if latest_version == "":
+		if Time.get_ticks_msec() - _update_looked_ms > UPDATE_LOOK_MS:
+			_check_for_update()
+	elif updater != null and int(updater.state) == updater.State.DONE:
+		ui.notify(t("update_restart") % latest_version)
+	else:
+		ui.notify(t("update_note") % [latest_version, VERSION])
+
+
+# (F105) The number to show of a version from the network: "1.3.3p17" -> "1.3.3". Only digits and
+# points get on the screen, whatever the other side sent.
+static func _shown_version(ver: String) -> String:
+	var v := ver.get_slice("p", 0).substr(0, 12)
+	for c in v:
+		if not "0123456789.".contains(c):
+			return "?"
+	return v if v != "" else "?"
+
+
+# (F105) What a guest with another version reads: who of the two has to update.
+func _version_text(guest_ver: String) -> String:
+	var theirs := _shown_version(guest_ver)
+	if theirs != "?" and _newer(VERSION, theirs):
+		return t("version_guest_old") % [VERSION, theirs]
+	if theirs != "?" and _newer(theirs, VERSION):
+		return t("version_host_old") % [VERSION, theirs]
+	return t("version_mismatch") % [WIRE_VERSION, guest_ver.substr(0, 16)]
+
+
+# (F105) The host wrote why it turned us away, in its own language, and a host up to 1.3.3 does not say who
+# has to update. Both versions stand in the text: say it in ours. Any other reason stays as it came.
+func _reason_text(reason: String) -> String:
+	var ours := false
+	var other := ""
+	for m in RegEx.create_from_string("[0-9]+(\\.[0-9]+)+").search_all(reason):
+		var v: String = m.get_string()
+		if v == VERSION:
+			ours = true
+		elif other == "" or other == v:
+			other = v
+		else:
+			return reason
+	if not ours or other == "":
+		return reason
+	if _newer(other, VERSION):
+		return t("version_guest_old") % [other, VERSION]
+	if _newer(VERSION, other):
+		return t("version_host_old") % [other, VERSION]
+	return reason
 
 
 # "1.10.0" is newer than "1.9.2"; anything not a plain number counts as 0
@@ -585,6 +643,7 @@ func host_steam() -> bool:
 	_steam_joining = false
 	steam.public_info = _next_public
 	_next_public = {}
+	_remind_update()
 	ui.notify(t("steam_creating"))
 	steam.host_lobby(MAX_PEERS)
 	return true
@@ -629,6 +688,7 @@ func join_steam(lobby_id: int) -> bool:
 		return false
 	if active():
 		leave()
+	_remind_update()
 	ui.notify(t("steam_entering"))
 	_steam_joining = true
 	_steam_hosting = false
@@ -819,6 +879,7 @@ func host(port: int) -> bool:
 	multiplayer.multiplayer_peer = peer
 	over_steam = false
 	_save_settings()
+	_remind_update()
 	ui.notify(t("server_open") % port)
 	_become_host()
 	return true
@@ -837,6 +898,7 @@ func join(ip: String, port: int) -> bool:
 	is_host = false
 	phase = Phase.CONNECTING
 	_save_settings()
+	_remind_update()
 	ui.notify(t("connecting"))  # no addresses on screen: people stream this
 	ui.refresh()
 	return true
@@ -869,6 +931,9 @@ func leave(reason: String = "") -> void:
 	is_host = false
 	players.clear()
 	pings.clear()
+	_way_at.clear()
+	way_ms.clear()
+	_behind_since.clear()
 	restore_rules()
 	_rules_hash = 0
 	_world_rx.clear()
@@ -942,6 +1007,11 @@ func _on_peer_connected(id: int) -> void:
 # not reach it: cut it off. Our own guests say hello as soon as they are connected.
 const HELLO_WAIT_S := 10.0
 var hello_drops := 0   # (test tools) peers cut off for saying no hello
+# (F105) Guest: the host answered our hello (it sent the players). A host whose mod has other
+# network words never sees our hello.
+const ANSWER_NOTE_S := 15.0
+const ANSWER_LEAVE_S := 60.0
+var _welcomed := false
 
 
 func _drop_if_silent(id: int) -> void:
@@ -952,11 +1022,22 @@ func _drop_if_silent(id: int) -> void:
 		return
 	trace.note("peer %d said no hello in %d s: cut off" % [id, int(HELLO_WAIT_S)])
 	hello_drops += 1
-	mpp.disconnect_peer(id)
+	# (F105) Most often a player with an older version of ours: tell both. The engine sends a word by
+	# its place in the sorted list, and in 1.3.0 and 1.3.1 the word at our _rx_hello's place is
+	# _rx_kick(reason): they read this text. Holds as long as no new word sorts before _rx_hello
+	# (_test/version_join_test.py). Anyone else drops it.
+	ui.notify(t("peer_no_hello") % VERSION)
+	_rx_hello.rpc_id(id, t("version_too_old") % VERSION)
+	await get_tree().create_timer(KICK_DROP_S).timeout
+	if is_host and mpp == multiplayer.multiplayer_peer and not players.has(id) and id in multiplayer.get_peers():
+		mpp.disconnect_peer(id)
 
 
 func _on_peer_disconnected(id: int) -> void:
 	trace.note("peer %d disconnected" % id)
+	_way_at.erase(id)
+	way_ms.erase(id)
+	_behind_since.erase(id)
 	if players.has(id):
 		ui.notify(t("left") % players[id]["name"], players[id]["color"])
 		players.erase(id)
@@ -971,9 +1052,26 @@ func _on_peer_disconnected(id: int) -> void:
 
 func _on_connected() -> void:
 	phase = Phase.LOBBY
+	_welcomed = false
 	ui.notify(t("connected_waiting"))
 	_rx_hello.rpc_id(1, my_name, WIRE_VERSION)
 	ui.refresh()
+	_wait_for_answer()
+
+
+# (F105) 1.3.0 and 1.3.1 hosts do not cut off a guest they cannot read: it waited for good. A host
+# busy loading answers late, so first only a note, and leave much later.
+func _wait_for_answer() -> void:
+	var mpp := multiplayer.multiplayer_peer
+	await get_tree().create_timer(ANSWER_NOTE_S).timeout
+	if is_host or _welcomed or mpp == null or mpp != multiplayer.multiplayer_peer:
+		return
+	trace.note("the host did not answer our hello in %d s" % int(ANSWER_NOTE_S))
+	ui.notify(t("host_no_answer") % VERSION)
+	await get_tree().create_timer(ANSWER_LEAVE_S - ANSWER_NOTE_S).timeout
+	if is_host or _welcomed or mpp != multiplayer.multiplayer_peer:
+		return
+	leave(t("host_no_answer") % VERSION)
 
 
 func _on_connection_failed() -> void:
@@ -982,6 +1080,9 @@ func _on_connection_failed() -> void:
 
 func _on_server_disconnected() -> void:
 	trace.note("lost the host")
+	if not _welcomed:
+		leave(t("host_no_answer") % VERSION)   # (F105) cut off before it answered our hello
+		return
 	leave(t("host_closed"))
 
 
@@ -1016,7 +1117,11 @@ func _rx_hello(pname: String, ver: String) -> void:
 	var id := multiplayer.get_remote_sender_id()
 	if ver != WIRE_VERSION:
 		trace.note("peer %d has another version: turned away" % id)
-		_rx_kick.rpc_id(id, t("version_mismatch") % [WIRE_VERSION, ver])
+		# (F105) says who of the two has to update, on both sides
+		_rx_kick.rpc_id(id, _version_text(ver))
+		ui.notify(t("version_host_note") % [_shown_version(ver), VERSION])
+		if latest_version == "":
+			_remind_update()
 		_drop_later(id)   # (#70) asked to leave, then cut off (as a ban)
 		return
 	if bans.has(_ban_key(id, pname)):
@@ -1046,7 +1151,10 @@ func _rx_hello(pname: String, ver: String) -> void:
 @rpc("authority", "call_remote", "reliable")
 func _rx_kick(reason: String) -> void:
 	_trace("kick")
-	leave(reason)
+	var turned_away := not _welcomed
+	leave(_reason_text(reason) if turned_away else reason)
+	if turned_away and latest_version == "":
+		_remind_update()   # (F105) so the UPDATE NOW button is there when they need it
 
 
 # ---------------------------------------------------------------- kick and ban
@@ -1109,6 +1217,9 @@ func _world_going() -> void:
 @rpc("authority", "call_remote", "reliable")
 func _rx_players(list: Dictionary) -> void:
 	_trace("players", list.size())
+	# (F105) the list goes to everyone connected: the host has taken us in once we are in it
+	if not is_host and list.has(multiplayer.get_unique_id()):
+		_welcomed = true
 	var before := players.keys()
 	players = list
 	if world_sync != null:
@@ -1385,6 +1496,46 @@ var pings := {}       # peer id -> ms to the host (host: 0)
 var _ping_t := 0.0
 var _pings_out_t := 0.0
 const PING_CHANNEL := 4
+# (F107) The ping does not show how long RELIABLE words take: they go in order and wait in a queue when
+# the host makes more than the line carries. One guest got everything 36 s late with a ping of 90 ms.
+# So a marker goes down the reliable way once a second, and the guest answers it on the ping channel.
+# While the newest answered marker is older than BEHIND_MS, that guest gets no belt words (mp_belts
+# send_all): the next full one, every 2 s, says every belt again. Only those. Machine words stay: a
+# clip's stop and a part's first pose are said once (review of 22 December), and building, item and
+# settings words are changes.
+const BEHIND_MS := 2500
+var _way_at := {}       # host: guest id -> when the newest marker it answered was sent (msec)
+var way_ms := {}        # host: guest id -> how long that marker took, there and back
+var _behind_since := {} # host: guest id -> since when it does not keep up (msec)
+var refresh_skipped := 0   # (test tools) belt words left out for a guest
+var sent_bytes := {}        # (test tools) host: bytes handed to the network, by kind of word
+
+
+func sent(what: String, n: int) -> void:
+	sent_bytes[what] = int(sent_bytes.get(what, 0)) + n
+
+
+func _way_late(id: int) -> bool:
+	var now := Time.get_ticks_msec()
+	return now - int(_way_at.get(id, now)) > BEHIND_MS
+
+
+# May this guest get belt words now? Not while it loads our world either: it cannot use them yet, they
+# only queue up behind the world, and it gets every belt when it is ready (_rx_client_ready).
+func keeps_up(id: int) -> bool:
+	return str((players.get(id, {}) as Dictionary).get("state", "")) != "loading" and not _way_late(id)
+
+
+func _note_behind(id: int) -> void:
+	if not _way_late(id):
+		if _behind_since.has(id):
+			trace.note("guest %d keeps up again after %d ms" % [id, Time.get_ticks_msec() - int(_behind_since[id])])
+			_behind_since.erase(id)
+	elif not _behind_since.has(id):
+		_behind_since[id] = Time.get_ticks_msec()
+		trace.note("guest %d does not keep up: no reliable word answered for %d ms, belt words left out" % [id,
+			Time.get_ticks_msec() - int(_way_at.get(id, 0))])
+
 
 func _ping_tick(delta: float) -> void:
 	if not is_host or not active() or multiplayer.multiplayer_peer == null:
@@ -1396,6 +1547,10 @@ func _ping_tick(delta: float) -> void:
 		for pid in players.keys():
 			if int(pid) != 1:
 				_rx_ping.rpc_id(int(pid), Time.get_ticks_usec(), str(trace.session))
+				if not _way_at.has(int(pid)):
+					_way_at[int(pid)] = Time.get_ticks_msec()
+				_rx_way.rpc_id(int(pid), Time.get_ticks_msec())
+				_note_behind(int(pid))
 	if _pings_out_t >= 2.0:
 		_pings_out_t = 0.0
 		pings[1] = 0
@@ -1423,6 +1578,24 @@ func _rx_pong(stamp: int) -> void:
 		return
 	# smoothed, so one slow packet does not make the number jump
 	pings[id] = roundi(lerpf(float(pings.get(id, ms)), ms, 0.35))
+
+
+# (F107) the marker on the reliable way, and its answer
+@rpc("authority", "call_remote", "reliable", 0)
+func _rx_way(stamp: int) -> void:
+	_rx_way_back.rpc_id(1, stamp)
+
+
+@rpc("any_peer", "call_remote", "unreliable", 4)
+func _rx_way_back(stamp: int) -> void:
+	if not is_host:
+		return
+	var id := multiplayer.get_remote_sender_id()
+	var now := Time.get_ticks_msec()
+	if not players.has(id) or stamp > now or stamp <= int(_way_at.get(id, -1)):
+		return
+	_way_at[id] = stamp
+	way_ms[id] = now - stamp
 
 
 @rpc("authority", "call_remote", "reliable", 0)
