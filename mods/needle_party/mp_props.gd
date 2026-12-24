@@ -261,6 +261,7 @@ func shutdown() -> void:
 			_remove_copy(it)
 	_sinking.clear()
 	_boarded.clear()
+	_late_boards.clear()
 	for g in _rp_wait.keys():
 		_drop_wait(g)
 	_rp_wait.clear()
@@ -566,6 +567,12 @@ func _remove_copy(it: Node) -> void:
 	if it.has_method("is_held") and it.is_held():
 		_let_go(it)
 	_forcetron_lets_go(it)
+	# (F112) joined before we stop listening: the end of the game's step can take a thrown item onto a
+	# belt, and with _busy set _on_removed did not hand it over to the host
+	if mp != null and is_instance_valid(mp):
+		mp.factory_join()
+	if not is_instance_valid(it):
+		return
 	_busy = true
 	_props_remove(it)
 	_busy = false
@@ -633,8 +640,12 @@ func _on_removed(item: Node) -> void:
 	if mine and _boarded.has(id):
 		# our belt took it, but the host's belts are the real ones: hand it over
 		# there, or the host's next belt snapshot wipes it and the hay is gone
-		_flush_builds_first()
-		mp.to_host(&"_rx_prop_board", [id, _boarded[id]])
+		if _builds_wait() and not board_in_catch:
+			boards_late += 1
+			_late_boards.append([id, _boarded[id]])   # (F111) in our next frame
+		else:
+			_flush_builds_first()
+			mp.to_host(&"_rx_prop_board", [id, _boarded[id]])
 		_boarded.erase(id)
 		_handed[id] = Time.get_ticks_msec()
 		_iev(id, "handover", item, " to=host via=belt")
@@ -676,6 +687,34 @@ func _flush_builds_first() -> void:
 	var ws: Variant = mp.world_sync if mp != null else null
 	if ws != null and is_instance_valid(ws):
 		ws.flush_builds_now()
+
+
+# (F111) Our belt takes an item from inside the game's own belt work (often the end of its factory
+# step), and _on_removed runs in there. When our player had built something in the 0.4 s before, the
+# build news went out from in there too: the whole yard read, the factory joined once more inside its
+# own end, every machine's switch and core hold set. A guest of 1.3.4 crashed with a damaged heap just
+# then (23 December: a bale thrown on a belt, a belt built). NOT shown to be the cause: 360 rounds of it
+# in copies did not crash. Taken out of there all the same: with build news waiting, the hand-over waits
+# for our next frame, the news first, then the items, in order.
+var _late_boards: Array = []   # [id, transform]
+var boards_late := 0           # (test tools) hand-overs that waited
+var board_in_catch := false    # (test tools) true: 1.3.4's way
+
+
+func _builds_wait() -> bool:
+	var ws: Variant = mp.world_sync if mp != null else null
+	return ws != null and is_instance_valid(ws) and bool(ws.get("_builds_dirty")) and not bool(ws.get("_applying_builds"))
+
+
+func _send_late_boards() -> void:
+	if _late_boards.is_empty():
+		return
+	var list := _late_boards
+	_late_boards = []
+	mp.factory_join()
+	_flush_builds_first()
+	for e in list:
+		mp.to_host(&"_rx_prop_board", [int(e[0]), e[1]])
 
 
 # Selling a spare bucket at the shop takes one from anywhere in the yard. Far from us it
@@ -1178,6 +1217,7 @@ func _process_inner(delta: float) -> void:
 		return
 	if not _ready_map:
 		return
+	_send_late_boards()
 	if mp.is_host:
 		_keep_t += delta
 		if _keep_t >= KEEP_TICK:
@@ -1570,6 +1610,7 @@ func on_add(sender: int, id: int, item_id: String, xf: Transform3D, state: Dicti
 		return
 	if not ItemDb.has_item(item_id):
 		return
+	mp.factory_join()   # (F112) as in _remove_copy
 	_busy = true
 	var it: Variant = _props_spawn(item_id, xf, state)
 	_busy = false
@@ -1987,6 +2028,8 @@ func send_all(pid: int) -> void:
 
 func on_reset(first: bool, ids: PackedInt64Array, owners: PackedInt32Array, entries: Array) -> void:
 	if first:
+		mp.factory_join()   # (F112) every item goes: not while the factory step runs
+		_late_boards.clear()
 		_busy = true
 		props.clear()
 		_busy = false

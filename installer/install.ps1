@@ -215,7 +215,7 @@ function Write-Cfg($sections, $path) {
 
 # ---------------------------------------------------------------- main
 Show-Banner
-Show-Title "NEEDLE PARTY  v1.3.4  -  co-op for Find The Needle" "made by Luna and Lolfa  -  based on AleDev11's co-op mod (MIT)"
+Show-Title "NEEDLE PARTY  v1.3.5  -  co-op for Find The Needle" "made by Luna and Lolfa  -  based on AleDev11's co-op mod (MIT)"
 
 $game = Find-Game
 if ($game -eq "" -or -not (Test-Path (Join-Path $game "FindTheNeedle.exe"))) {
@@ -373,7 +373,7 @@ if ($Uninstall) {
 Show-Finish "INSTALLED  -  TIME TO FIND THE NEEDLE!" "Green"
 Say "  NEEDLE PARTY installed - smooth belts on" "Green"
 Say "  >> Start the game FROM STEAM: the main menu shows NEEDLE PARTY." "White"
-Say "  >> Everyone in the session needs this same version (1.3.4)." "White"
+Say "  >> Everyone in the session needs this same version (1.3.5)." "White"
 Say "  >> F9 in the game opens the panel." "White"
 Say ""
 Say "  Game updates can reset override.cfg - just run install.bat again." "DarkGray"

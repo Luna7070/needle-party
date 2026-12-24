@@ -5,7 +5,7 @@
 **Online co-op multiplayer mod for [Find The Needle](https://store.steampowered.com/app/5160800/Find_The_Needle/) (full game).**
 Play with your friends over Steam: same haystack, same factory, shared money.
 
-![version](https://img.shields.io/badge/version-1.3.4-f5bc47?style=flat-square)
+![version](https://img.shields.io/badge/version-1.3.5-f5bc47?style=flat-square)
 ![players](https://img.shields.io/badge/players-up%20to%208-1c1814?style=flat-square)
 ![license](https://img.shields.io/badge/license-MIT-1c1814?style=flat-square)
 

@@ -44,6 +44,12 @@ const CLIENT_FROZEN := ["piston_rakes", "robotic_arms", "hay_drones", "scanners"
 const CLIENT_FROZEN_IF_MACHINE := ["extras", "belt_gates", "switch_boxes",
 	"fixtures", "belt_poles"]
 
+# The areas a machine takes things in by (the same names as in mp_machines).
+const MOUTHS := ["_intake", "_hopper", "_mouth", "_mouth_area", "_wad_mouth",
+	"_brick_mouth", "_catch"]
+var mouths_closed := 0   # (test tools) guest: areas that look at nothing now
+var mouth_spots: Array = []   # (F114) guest: where they are, made again every second (mp_strands)
+
 const BUILD_ARRAYS := ["conveyors", "corners", "water_mains", "water_splitters",
 	"robotic_arms", "platforms", "stairs", "railings", "walls", "roofs", "scanners",
 	"compressors", "pulpers", "papers", "briquette_presses", "wrappers", "silos",
@@ -1168,6 +1174,7 @@ func _flush_builds() -> void:
 			for k in cur:
 				if not was.has(k):
 					_own_change[k] = _flushed_at
+		mp.trace.note("own builds out: %s added, %s removed" % [_types_of(adds), _types_of(removes)])   # (F111) for crash logs
 		mp._rx_builds.rpc(adds, removes)
 	if _is_client():
 		_freeze_client_machines()
@@ -1749,6 +1756,7 @@ func _freeze_client_machines() -> void:
 	mp.factory_join()   # (F89) the clock's switches and the core's hold: not while the factory step runs
 	var clock := _factory_clock()
 	var clock_stops: bool = clock != null and clock.has_method("set_machine_on")
+	mouth_spots.clear()
 	for a in CLIENT_FROZEN + CLIENT_FROZEN_IF_MACHINE:
 		var arr: Variant = builds.get(a)
 		if not (arr is Array):
@@ -1773,6 +1781,7 @@ func _freeze_client_machines() -> void:
 				n.call("core_hold", true)
 			elif n.has_method("_core_leave") and n.get("_core") is int and int(n.get("_core")) > 0:
 				n.call("_core_leave")   # no hold on this one (the excavator): out of the core (its id is 0 then)
+			_close_mouths(n)
 			if n.has_meta("mp_stopped"):
 				continue
 			n.set_meta("mp_stopped", true)
@@ -1785,6 +1794,24 @@ func _freeze_client_machines() -> void:
 			if n.process_mode == Node.PROCESS_MODE_DISABLED:
 				n.process_mode = Node.PROCESS_MODE_INHERIT
 			_still_animations(n)
+
+
+# (F113) A guest's machine must not see what lies in its mouth. Since game V20 the mouth tells the factory
+# core that something is there, and the machine takes it in although it is held: the guest's hay went into
+# its own copy, the host heard "deleted" and its machine got nothing (bug report of 24 December: "I cannot
+# put anything in machines"). With no layer to look at the area stays, finds nothing, and the host's machine
+# takes the item (mp_machines _feed_mouths). Asked again every second: an upgrade makes a new area.
+func _close_mouths(n: Node) -> void:
+	for mouth in MOUTHS:
+		var a: Variant = n.get(mouth)
+		# an Area3D, or the game's own LooseVolume (silo, smelter), which is none but works alike
+		if not (a is Node3D) or not a.has_method("get_overlapping_bodies"):
+			continue
+		if int(a.get("collision_mask")) != 0:
+			a.set("collision_mask", 0)
+			mouths_closed += 1
+		if (a as Node3D).is_inside_tree():
+			mouth_spots.append((a as Node3D).global_position)
 
 
 # (F86) a node the game's factory core runs (or can run): it has the core's hold, or a core id.

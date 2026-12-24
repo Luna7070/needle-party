@@ -4,7 +4,7 @@
 # hand-off and every RPC. Per-world syncing lives in mp_world.gd.
 extends Node
 
-const VERSION := "1.3.4"  # full game (app 5160800); older versions are refused at the hello
+const VERSION := "1.3.5"  # full game (app 5160800); older versions are refused at the hello
 # Raised whenever what travels between PCs changes, also between test builds of one
 # version: two TEST zips of 1.2.19 both said "1.2.19", a guest on the newer one waited for
 # belt messages the older host never sent, and every belt jammed. Host and guest must match.
@@ -587,6 +587,8 @@ func factory_join() -> void:
 				if sc is Script and (sc as Script).has_script_method("join_now"):
 					_fc_cls = sc
 				break
+		if trace != null:   # (F111) a crash log could not say whether the joins worked at all
+			trace.note("factory join: %s" % ("found" if _fc_cls != null else "NOT FOUND, nothing waits for the factory step"))
 	if _fc_cls == null:
 		return
 	var t0 := Time.get_ticks_usec()
@@ -931,7 +933,7 @@ func leave(reason: String = "") -> void:
 	is_host = false
 	players.clear()
 	pings.clear()
-	_way_at.clear()
+	_way_out.clear()
 	way_ms.clear()
 	_behind_since.clear()
 	restore_rules()
@@ -1035,7 +1037,7 @@ func _drop_if_silent(id: int) -> void:
 
 func _on_peer_disconnected(id: int) -> void:
 	trace.note("peer %d disconnected" % id)
-	_way_at.erase(id)
+	_way_out.erase(id)
 	way_ms.erase(id)
 	_behind_since.erase(id)
 	if players.has(id):
@@ -1498,13 +1500,17 @@ var _pings_out_t := 0.0
 const PING_CHANNEL := 4
 # (F107) The ping does not show how long RELIABLE words take: they go in order and wait in a queue when
 # the host makes more than the line carries. One guest got everything 36 s late with a ping of 90 ms.
-# So a marker goes down the reliable way once a second, and the guest answers it on the ping channel.
-# While the newest answered marker is older than BEHIND_MS, that guest gets no belt words (mp_belts
+# So a marker goes down the reliable way once a second, and the guest answers it (F110: reliably too).
+# While BEHIND_MARKS markers in a row are not answered, that guest gets no belt words (mp_belts
 # send_all): the next full one, every 2 s, says every belt again. Only those. Machine words stay: a
 # clip's stop and a part's first pose are said once (review of 22 December), and building, item and
 # settings words are changes.
-const BEHIND_MS := 2500
-var _way_at := {}       # host: guest id -> when the newest marker it answered was sent (msec)
+# (F109) Counted in markers, not in time: 1.3.4 looked at how long ago the last answered marker was
+# sent, and a host whose own frame stood (loading its save, 2.8 to 8.2 s in the first 1.3.4 logs) took
+# every guest for late. A host that stands sends no markers, so none stay unanswered.
+const BEHIND_MARKS := 3
+const WAY_KEEP := 120    # markers remembered per guest at the most
+var _way_out := {}      # host: guest id -> when the markers it has not answered yet were sent (msec), oldest first
 var way_ms := {}        # host: guest id -> how long that marker took, there and back
 var _behind_since := {} # host: guest id -> since when it does not keep up (msec)
 var refresh_skipped := 0   # (test tools) belt words left out for a guest
@@ -1516,8 +1522,8 @@ func sent(what: String, n: int) -> void:
 
 
 func _way_late(id: int) -> bool:
-	var now := Time.get_ticks_msec()
-	return now - int(_way_at.get(id, now)) > BEHIND_MS
+	var out: Variant = _way_out.get(id)
+	return out is Array and (out as Array).size() >= BEHIND_MARKS
 
 
 # May this guest get belt words now? Not while it loads our world either: it cannot use them yet, they
@@ -1527,14 +1533,17 @@ func keeps_up(id: int) -> bool:
 
 
 func _note_behind(id: int) -> void:
-	if not _way_late(id):
+	# a guest that loads our world answers nothing for a while and gets no belt words anyway: no note
+	var loading := str((players.get(id, {}) as Dictionary).get("state", "")) == "loading"
+	if loading or not _way_late(id):
 		if _behind_since.has(id):
 			trace.note("guest %d keeps up again after %d ms" % [id, Time.get_ticks_msec() - int(_behind_since[id])])
 			_behind_since.erase(id)
 	elif not _behind_since.has(id):
 		_behind_since[id] = Time.get_ticks_msec()
-		trace.note("guest %d does not keep up: no reliable word answered for %d ms, belt words left out" % [id,
-			Time.get_ticks_msec() - int(_way_at.get(id, 0))])
+		var out: Array = _way_out.get(id, [])
+		trace.note("guest %d does not keep up: %d markers not answered, the oldest of %d ms ago; belt words left out" % [id,
+			out.size(), Time.get_ticks_msec() - (int(out[0]) if not out.is_empty() else 0)])
 
 
 func _ping_tick(delta: float) -> void:
@@ -1547,9 +1556,13 @@ func _ping_tick(delta: float) -> void:
 		for pid in players.keys():
 			if int(pid) != 1:
 				_rx_ping.rpc_id(int(pid), Time.get_ticks_usec(), str(trace.session))
-				if not _way_at.has(int(pid)):
-					_way_at[int(pid)] = Time.get_ticks_msec()
-				_rx_way.rpc_id(int(pid), Time.get_ticks_msec())
+				var way_now := Time.get_ticks_msec()
+				var out: Array = _way_out.get(int(pid), [])
+				out.append(way_now)
+				if out.size() > WAY_KEEP:
+					out.pop_front()
+				_way_out[int(pid)] = out
+				_rx_way.rpc_id(int(pid), way_now)
 				_note_behind(int(pid))
 	if _pings_out_t >= 2.0:
 		_pings_out_t = 0.0
@@ -1586,15 +1599,20 @@ func _rx_way(stamp: int) -> void:
 	_rx_way_back.rpc_id(1, stamp)
 
 
-@rpc("any_peer", "call_remote", "unreliable", 4)
+# (F110) reliable: a lost answer looked like a late guest (three in a row on a busy PC). It is one small
+# word a second, and what a guest sends is little: it does not wait long.
+@rpc("any_peer", "call_remote", "reliable", 4)
 func _rx_way_back(stamp: int) -> void:
 	if not is_host:
 		return
 	var id := multiplayer.get_remote_sender_id()
 	var now := Time.get_ticks_msec()
-	if not players.has(id) or stamp > now or stamp <= int(_way_at.get(id, -1)):
+	var out: Variant = _way_out.get(id)
+	if not players.has(id) or stamp > now or not (out is Array) or (out as Array).is_empty() or stamp < int((out as Array)[0]):
 		return
-	_way_at[id] = stamp
+	# this marker and every older one came through (they go in order)
+	while not (out as Array).is_empty() and int((out as Array)[0]) <= stamp:
+		(out as Array).pop_front()
 	way_ms[id] = now - stamp
 
 

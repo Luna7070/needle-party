@@ -206,6 +206,67 @@ func _near(at: Vector3, watchers: Array) -> bool:
 const SCAN_SLICE := 500
 var _scan_at := 0
 
+# (F114) Guest: straw at a machine's mouth is told to the host at any distance, and past the cap above.
+# Otherwise a guest alone at a machine could pour loose hay in all day: the host never heard of it (nobody
+# was near enough to see it) and its machine got nothing.
+const MOUTH_R := 2.5        # this close to a mouth's middle
+const MOUTH_REACH := 14.0   # only mouths this near to our own player
+const MOUTH_EXTRA := 200
+var _mouths: Array = []     # the mouths near our player now
+var _mouth_at := 0
+
+
+func _mouths_here() -> Array:
+	var out: Array = []
+	var ws: Variant = mp.world_sync
+	var pl: Variant = world.get("player") if world != null and is_instance_valid(world) else null
+	if mp.is_host or ws == null or not is_instance_valid(ws) or not (pl is Node3D) or not (pl as Node3D).is_inside_tree():
+		return out
+	var me: Vector3 = (pl as Node3D).global_position
+	for m in ws.mouth_spots:
+		if me.distance_squared_to(m) < MOUTH_REACH * MOUTH_REACH:
+			out.append(m)
+	return out
+
+
+func _at_mouth(at: Vector3) -> bool:
+	for m in _mouths:
+		if at.distance_squared_to(m) < MOUTH_R * MOUTH_R:
+			return true
+	return false
+
+
+# Straw at a mouth that the ordinary look below leaves out: one slice of the pile per tick as well.
+func _scan_mouths(active: Array, adds: Array) -> void:
+	var n := active.size()
+	if _mouths.is_empty() or n == 0:
+		return
+	var count := mini(n, SCAN_SLICE)
+	for i in count:
+		if _mine.size() >= MINE_CAP + MOUTH_EXTRA or adds.size() >= ADD_BUDGET * 2:
+			count = i
+			break
+		var b: Variant = active[(_mouth_at + i) % n]
+		if b == null or not is_instance_valid(b) or not (b as Node3D).is_inside_tree():
+			continue
+		if not _at_mouth((b as Node3D).global_position):
+			continue
+		if b.has_meta("mp_ghost") or b.has_meta("needle_index") or bool(b.get_meta("protected", false)):
+			continue
+		if b.has_meta("mp_sid") and _mine.get(int(b.get_meta("mp_sid"))) == b:
+			continue
+		_take_on(b as Node3D, adds)
+	_mouth_at = (_mouth_at + count) % n
+
+
+func _take_on(b: Node3D, adds: Array) -> void:
+	var sid := _new_sid()
+	b.set_meta("mp_sid", sid)
+	_mine[sid] = b
+	_watch(b)
+	_sent[sid] = b.global_transform
+	adds.append([sid, b.global_transform, b.get_meta("tint", Color(1, 1, 1))])
+
 func _scan() -> void:
 	var watchers := _watchers()
 	var active: Variant = live.get("_active")
@@ -213,12 +274,13 @@ func _scan() -> void:
 		return
 	var adds: Array = []
 	var drop := PackedInt64Array()
+	_mouths = _mouths_here()
 	# ours: keep what is still loose and in sight, let go of the rest
 	for sid in _mine.keys():
 		var b: Variant = _mine[sid]
 		var keep: bool = not watchers.is_empty() and b != null and is_instance_valid(b) \
 			and (b as Node3D).is_inside_tree() and not bool(b.get_meta("protected", false)) \
-			and _near((b as Node3D).global_position, watchers)
+			and (_near((b as Node3D).global_position, watchers) or _at_mouth((b as Node3D).global_position))
 		if keep:
 			continue
 		_mine.erase(sid)
@@ -249,14 +311,10 @@ func _scan() -> void:
 			var body := b as Node3D
 			if not body.is_inside_tree() or not _near(body.global_position, watchers):
 				continue
-			var sid := _new_sid()
-			b.set_meta("mp_sid", sid)
-			_mine[sid] = b
-			_watch(b)
-			_sent[sid] = body.global_transform
-			adds.append([sid, body.global_transform,
-				b.get_meta("tint", Color(1, 1, 1))])
+			_take_on(body, adds)
 		_scan_at = (_scan_at + looked) % n
+	if not watchers.is_empty():
+		_scan_mouths(active, adds)
 	if not adds.is_empty():
 		mp._rx_straw_add.rpc(adds)
 	if drop.size() > 0:

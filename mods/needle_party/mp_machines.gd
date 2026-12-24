@@ -2010,6 +2010,7 @@ func _feed_mouths() -> void:
 	var watchers := _watchers()
 	if watchers.is_empty():
 		return
+	var joined := false
 	for key in _nodes:
 		var n: Variant = _nodes[key]
 		if n == null or not is_instance_valid(n) or not (n as Node3D).is_inside_tree():
@@ -2018,9 +2019,13 @@ func _feed_mouths() -> void:
 			continue
 		for mouth in MOUTHS:
 			var a: Variant = (n as Node).get(mouth)
-			if not (a is Area3D) or not (a as Area3D).is_inside_tree():
+			# (F113) an Area3D, or the game's own LooseVolume (silo, smelter), which is none but works alike
+			if not (a is Node3D) or not (a as Node3D).is_inside_tree() or not a.has_method("get_overlapping_bodies"):
 				continue
-			for body in (a as Area3D).get_overlapping_bodies():
+			if not joined and not (a is Area3D):
+				joined = true
+				mp.factory_join()   # the game's own volume: not while its factory step may change it
+			for body in a.call("get_overlapping_bodies"):
 				if not props.host_take(body) and straws != null and is_instance_valid(straws):
 					straws.host_take(body)
 

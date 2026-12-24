@@ -2,6 +2,20 @@
 
 All versions need every player on the same version; older ones are refused when joining.
 
+## 1.3.5 (24 December 2026)
+
+- Fixed: **a guest could not fill machines by hand** (compressor, silo, smelter, generator and every other machine with
+  an opening). The hay disappeared for the guest and never arrived in the host's machine. Loose hay from the
+  pitchfork now arrives too when the host is far away. Tested in hidden copies with compressors and a silo, hay tufts
+  and loose hay; not yet in a real Steam session.
+- Fixed: after the host's own game stood for a few seconds (loading, a long freeze), the host took every guest for
+  "late" for about a second and left out belt updates for guests without exact belts. Now a guest counts as late only
+  when it really does not answer, and an answer that gets lost on the way no longer counts against it.
+- Changed: when a guest's belt catches a thrown item right after the guest built something, the item is handed to the
+  host one frame later, outside the game's own belt work. (One guest's game crashed in such a moment; it is not known
+  whether this was the cause.)
+- Fixed: in a rare moment a thrown item that landed on a guest's belt was not handed to the host.
+
 ## 1.3.4 (23 December 2026)
 
 - Players now read **who has to update**. When two versions do not fit, both the guest and the host see a message with
